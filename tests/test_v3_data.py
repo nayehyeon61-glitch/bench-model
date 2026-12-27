@@ -57,6 +57,22 @@ def test_every_frame_of_window_stays_in_split_and_pressure_is_target_only(tmp_pa
             archive.batch(invalid, 2)
 
 
+def test_archive_index_needs_every_requested_time(tmp_path):
+    info = coords()
+    np.savez(tmp_path / "coords.npz", **info)
+    np.save(tmp_path / "state.npy", np.zeros((10, 83, 4, 8), dtype=np.float32))
+    archive = Archive(tmp_path)
+    wanted = np.array([["2020-02-28T00", "2020-03-03T12"], ["2020-02-29T12", "2020-02-29T12"]], dtype="datetime64[h]")
+    np.testing.assert_array_equal(archive.index(wanted), [[0, 9], [3, 3]])
+    np.testing.assert_array_equal(archive.index(wanted.astype("datetime64[ns]")), [[0, 9], [3, 3]])
+    # A time before the archive, after it or between two analyses has no analysis to verify against.
+    for missing in ("2020-02-27T12", "2020-03-04T00", "2020-02-29T06"):
+        with pytest.raises(ValueError, match="lacks"):
+            archive.index(np.array([info["time"][2], np.datetime64(missing, "h")]))
+    with pytest.raises(ValueError, match="lacks"):
+        archive.index(np.array(["2020-02-29T00:30"], dtype="datetime64[m]"))
+
+
 def test_quarter_aggregation_covers_seam_and_preserves_spherical_land_integral(tmp_path):
     src = coords(9, 16, True)
     dst = coords(4, 8)

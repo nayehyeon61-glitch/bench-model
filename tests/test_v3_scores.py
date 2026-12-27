@@ -104,6 +104,12 @@ def test_scorecard_round_trip_summary_and_paired_comparison(tmp_path):
     assert all(r["relative"] == pytest.approx(.8) for r in compare(ours, ref, field="fair"))
     with pytest.raises(ValueError):
         compare(ours, ref, field="mse")
+    # Identical scores are no difference at all. The same nonzero difference in every case is certain.
+    same = compare(ref, ref)
+    assert all(r["relative"] == 0 and r["p"] == 1 for r in same)
+    assert digest(same)["significantly_better"] == 0 and digest(same)["significantly_worse"] == 0
+    shifted = card(np.full_like(base, 3.)), card(np.full_like(base, 2.))
+    assert all(r["relative"] == .5 and r["p"] == 0 for r in compare(*shifted))
     # Noise without a mean difference is not significant on most targets.
     noisy = card(base * rng.uniform(.8, 1.2, size=base.shape))
     assert digest(compare(noisy, card(base)))["significantly_better"] < .15

@@ -184,7 +184,11 @@ def compare(ours, reference, only_headline=True, field="crps"):
             if n > 2 and variance > 0:
                 r1 = float(np.clip((centered[1:] * centered[:-1]).sum() / (centered ** 2).sum(), 0, .99))
             n_eff = max(n * (1 - r1) / (1 + r1), 2.)
-            t = d.mean() / math.sqrt(variance / n_eff) if variance > 0 else math.copysign(math.inf, d.mean())
+            if variance > 0:
+                t = d.mean() / math.sqrt(variance / n_eff)
+            else:
+                # The same difference in every case. Zero is no difference, anything else is certain.
+                t = math.copysign(math.inf, d.mean()) if d.mean() else 0.
             rows.append(dict(lead_hours=int(hours), name=str(ours.names[c]), cases=int(n),
                              ours=float(x[both].mean()), reference=float(y[both].mean()),
                              relative=float(d.mean() / y[both].mean()),

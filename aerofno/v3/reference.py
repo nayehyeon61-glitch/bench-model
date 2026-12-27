@@ -126,9 +126,7 @@ def run(args):
     if (leads % 12).any():
         raise ValueError("The archive verifies leads that are multiples of 12 h")
     chosen = cases(forecast.time, args.start, args.stop, args.stride, args.block)
-    valid = np.searchsorted(data.time, forecast.time[chosen][:, None] + leads * np.timedelta64(1, "h"))
-    if (valid >= len(data.time)).any():
-        raise ValueError("The archive ends before the last verification time")
+    valid = data.index(forecast.time[chosen][:, None] + leads * np.timedelta64(1, "h"))
     step = forecast.meta[next(iter(forecast.variables)) + "/.zarray"]["chunks"][0]
     card = Scorecard(forecast.time[chosen], leads, members, args.label or args.dataset)
     area = area_weights(data.lat, len(data.lon))

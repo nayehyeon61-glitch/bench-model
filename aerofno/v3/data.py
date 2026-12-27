@@ -110,6 +110,13 @@ class Archive:
         left, right = self.time.searchsorted([a, b])
         return np.arange(left + 1, right - n, dtype=np.int64)
 
+    def index(self, wanted):
+        """Positions of the analyses at the times `wanted`. The archive must hold every one of them."""
+        at = np.searchsorted(self.time, wanted)
+        if (at >= len(self.time)).any() or not np.array_equal(self.time[at], wanted):
+            raise ValueError("The archive lacks an analysis at a requested time")
+        return at
+
     def batch(self, ids, steps):
         """Return physical states, calendar terms and optional target-only pressure.
 
