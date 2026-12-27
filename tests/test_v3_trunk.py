@@ -1,18 +1,20 @@
 """The dense trunk: a wide layer in every stage, with modulation by region, season and noise."""
+import copy
 from functools import partial
 
+import numpy as np
 import pytest
 import torch
 
-from aerofno.v3 import checkpoint
-from aerofno.v3.data import LEVELS, clock
+from aerofno.v3 import checkpoint, optim
+from aerofno.v3.data import C, LEVELS, clock
 from aerofno.v3.experts import Modulation
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.noise import Stream
 from aerofno.v3.objective import rollout
 from aerofno.v3.physics import Physics
 from aerofno.v3.temporal import TimeLinear, configure
-from aerofno.v3.train import validate_config
+from aerofno.v3.train import prepare, update, validate_config
 
 KNOTS = [12, 24, 48, 72, 120, 240, 360]
 
@@ -124,3 +126,40 @@ def test_unknown_trunk_or_precision_is_refused(tiny):
             SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions, stats)
         with pytest.raises(ValueError, match='trunk'):
             validate_config(dict(cfg, architecture=arch))
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_the_wide_network_trains_and_forecasts_on_each_device(dense, device):
+    """Everything that configs/v33.json turns on, and the options that it leaves off."""
+    build, data, cfg, state = dense
+    net = build(precision='bf16', local_kernel=3, propagator_modes=3, local_components=4, local_passes=2,
+                cell_components=3, cell_around=2, links=2, places=3, core_truncation=3)
+    rng = torch.Generator().manual_seed(3)
+    net.install(dict(modes=torch.linalg.qr(torch.randn(net.guess.modes.shape, generator=rng))[0],
+                     feature_scale=torch.ones(3), operator=torch.randn(6, 3, generator=rng) * .1,
+                     spread=torch.full((C, 1, 1), .4)))
+    with torch.no_grad():
+        plain = net.first_guess(*state)
+        for name, value in net.named_buffers():
+            if name.startswith(('local.weight', 'cells.weight')):
+                value.normal_(std=.01, generator=rng)
+        assert not torch.equal(net.first_guess(*state), plain)
+        target = prepare(device)
+        moved = copy.deepcopy(net).to(target)
+        assert all(v.device.type == target.type for v in (*moved.buffers(), *moved.parameters()))
+        noise = Stream(net, 1, 1, torch.Generator().manual_seed(0)).next()
+        expected = net.eval()(*state, 1, noise)[0]
+        actual = moved.eval()(*(v.to(target) for v in state), 1, noise.to(target))[0]
+        # Two devices round bf16 products differently.
+        added = (expected - net.first_guess(*state)).abs().max()
+        assert (actual.cpu() - expected).abs().max() < .05 * added
+    cfg = dict(cfg, architecture=net.arch, training=dict(cfg['training'], optimizer='muon', batch=2))
+    opt = optim.build(moved, configure(moved.train(), 'joint'), cfg['training'])
+    params = [p for group in opt.param_groups for p in group['params']]
+    before = {name: p.detach().clone() for name, p in moved.named_parameters()}
+    for members in (1, None):
+        terms = update(moved, data, np.array([1, 2]), 1, cfg, Physics(LEVELS).to(target), params, opt, 0, members)
+        assert all(np.isfinite(float(v)) for v in terms.values())
+    after = dict(moved.named_parameters())
+    for name in ('stages.0.wide.up.weight', 'stages.3.modulation.weight', 'lift.weight'):
+        assert after[name].isfinite().all() and not torch.equal(after[name], before[name])

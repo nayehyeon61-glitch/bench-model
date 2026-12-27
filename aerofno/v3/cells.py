@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from .data import C
-from .local import EMBARGO, STEPS, _iterated, neighbours
+from .local import EMBARGO, STEPS, _iterated, iterations, neighbours
 
 RIDGES = (.03, .1, .3, 1., 3.)
 SURFACE = 5
@@ -32,8 +32,8 @@ LATE = 320  # starts for the choice of the ridges, whose predictors stay in memo
 class CellPropagator(nn.Module):
     """The fitted regressions. A new module is the zero operator."""
 
-    def __init__(self, lat, width, components, around, poles):
-        """components of the own column, and `around` of them for each neighbour."""
+    def __init__(self, lat, width, components, around, poles, core=False):
+        """components of the own column, and `around` of them for each neighbour. core as in local.py."""
         super().__init__()
         if any(type(v) is not int or v < 1 for v in (components, around)):
             raise ValueError("Cell components must be positive integers")
@@ -44,17 +44,22 @@ class CellPropagator(nn.Module):
         self.register_buffer("axes", torch.eye(C, components))
         self.around = around
         self.season = min(12, components)
-        column = 2 * (SURFACE + components)
+        column = (3 if core else 2) * (SURFACE + components)
         self.count = 8 + 2 * column + 3 * self.season + 8 * around
         self.register_buffer("weight", torch.zeros(len(self.at), self.count, C))
 
-    def predictors(self, x, dx, forecast, calendar):
+    def predictors(self, x, dx, forecast, calendar, outlook=None):
         """[H*W, B, count] predictors from encoded fields and the calendar [B,8] of the present state."""
         now, change, ahead = (v.flatten(2).permute(2, 0, 1) for v in (x, dx, forecast))
         cells = len(now)
         q = ahead @ self.axes
         move = ahead - now
-        column = torch.cat((ahead[..., :SURFACE], move[..., :SURFACE], q, move @ self.axes), -1)
+        column = [ahead[..., :SURFACE], move[..., :SURFACE], q, move @ self.axes]
+        if outlook is not None:
+            # As in local.py, the gradient takes what the core says beyond the forecast for a constant.
+            gap = (outlook - forecast).detach().flatten(2).permute(2, 0, 1)
+            column += [gap[..., :SURFACE], gap @ self.axes]
+        column = torch.cat(column, -1)
         few = q[..., :self.around]
         ring = (few[self.at] - few[:, None]).transpose(1, 2).flatten(2)
         when = calendar.expand(cells, -1, -1)
@@ -62,9 +67,9 @@ class CellPropagator(nn.Module):
         return torch.cat((when, column, column * when[..., 5:6], yearly * when[..., 1:2], yearly * when[..., 2:3],
                           change @ self.axes[:, :self.season], ring), -1)
 
-    def forward(self, x, dx, forecast, calendar):
+    def forward(self, x, dx, forecast, calendar, outlook=None):
         """The correction [B,83,H,W] of an encoded forecast."""
-        out = self.predictors(x, dx, forecast, calendar) @ self.weight
+        out = self.predictors(x, dx, forecast, calendar, outlook) @ self.weight
         return out.permute(1, 2, 0).reshape(x.shape)
 
 
@@ -89,7 +94,7 @@ def fit(net, archive, ids, count):
     long = late[late + STEPS <= last + 1]
     if not len(long):
         raise ValueError("Too few training starts to select the ridge")
-    long = long[np.linspace(0, len(long) - 1, min(len(long), 32), dtype=int)]
+    long = long[np.linspace(0, len(long) - 1, min(len(long), iterations(net)), dtype=int)]
     late = late[np.linspace(0, len(late) - 1, min(len(late), LATE), dtype=int)]
     tool, (h, w) = net.cells, net.shape
     area = (net.area[0, 0] / net.area.sum()).flatten()
@@ -102,7 +107,7 @@ def fit(net, archive, ids, count):
         """Predictors [cells, B, count] and what the shared first guess misses [cells, B, 83]."""
         frames, phases, _ = archive.batch(block, 1)
         old, now, after = frames.unbind(1)
-        forecast, inputs = net.shared_guess(old, now, phases)
+        forecast, inputs = net.shared_guess(old, now, phases, net.stored_outlook(archive, block))
         goal = net.encode(after, phases[:, 2]) - forecast
         return tool.predictors(*inputs), goal.flatten(2).permute(2, 0, 1)
 

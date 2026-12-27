@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import cells, checkpoint, concepts, local, optim, propagator
+from . import cells, checkpoint, concepts, dynamics, local, optim, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, channels, load_grid
 from .model import SphereForecast
@@ -37,7 +37,7 @@ def validate_config(cfg):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
                        (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
-                       (a, 'places')):
+                       (a, 'places'), (a, 'core_truncation')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
     if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], t['extend_knots'])):
@@ -48,7 +48,7 @@ def validate_config(cfg):
         raise ValueError('loops must be an integer in 1..8')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
                              'local_frames','cell_frames','check_every','validation_members')]
-    counts += [a['propagator_degree'], a['local_passes'], a['cell_around']]
+    counts += [a['propagator_degree'], a['local_passes'], a['cell_around'], a['core_step']]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
     counts += [v['members'] for v in t['curriculum'] if 'members' in v]
@@ -168,13 +168,16 @@ def _initialize(args, cfg, data, train_ids):
                               arch['propagator_modes'], t['propagator_frames'])
 
     reports = {}
-    parent, learned = None, 0
+    parent, learned, fitted_already = None, 0, bool(args.base)
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
-        if old['architecture'] != arch:
-            raise ValueError('Base and new architecture differ')
         parent, learned = old['period'], old['training']['curriculum'][-1]['steps']
+        if old['architecture'] != arch:
+            if args.mode == 'lora':
+                raise ValueError('An adapter keeps the architecture of its base model')
+            # A new first guess changes what every forecast step has to add.
+            net, fitted_already, learned = checkpoint.with_core(net, arch), False, 0
     elif args.atlas:
         net = checkpoint.from_atlas(args.atlas, arch, data.lat, data.lon)
         source = json.loads((args.atlas / 'lock.json').read_text())['config']
@@ -190,13 +193,17 @@ def _initialize(args, cfg, data, train_ids):
             fitted, reports['propagator'] = first_guess(stats)
             stats.update(fitted)
         net = SphereForecast(arch, data.lat, data.lon, static, regions, stats)
-    if arch['local_components'] and not args.base:
+    if net.core is not None:
+        dynamics.check(net.core, data)
+        if not fitted_already:
+            net.drift.copy_(dynamics.fit_drift(net, data, train_ids, t['normalization_frames']))
+    if arch['local_components'] and not fitted_already:
         fitted, reports['local'] = local.fit(net, data, train_ids, t['local_frames'])
         net.install_local(fitted)
-    if arch['cell_components'] and not args.base:
+    if arch['cell_components'] and not fitted_already:
         fitted, reports['cells'] = cells.fit(net, data, train_ids, t['cell_frames'])
         net.install_cells(fitted)
-    if arch['concepts'] and not args.base:
+    if arch['concepts'] and not fitted_already:
         # A base model brings the spread of its concepts. Here the first guess is new.
         net.concept_scale.copy_(concepts.fit_scale(net, data, train_ids, t['normalization_frames']))
     for key in ('validation','stop'):
@@ -303,7 +310,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--config', type=Path, default=Path('configs/v3.json'))
+    parser.add_argument('--config', type=Path, default=Path('configs/v33.json'))
     parser.add_argument('--out', type=Path, required=True, help='New directory')
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--grid', type=Path, help='Start with new weights and this grid.npz')

@@ -78,7 +78,8 @@ def tokens(field):
 class LocalPropagator(nn.Module):
     """The fitted regressions, one per pass. A new module is the zero operator."""
 
-    def __init__(self, lat, width, components, passes, poles):
+    def __init__(self, lat, width, components, passes, poles, core=False):
+        """core=True adds the forecast of the dynamical core to the predictors."""
         super().__init__()
         if type(components) is not int or not 1 <= components <= C:
             raise ValueError("local_components must be an integer in 1..83")
@@ -89,8 +90,10 @@ class LocalPropagator(nn.Module):
         self.register_buffer("columns", columns, persistent=False)
         self.register_buffer("axes", torch.eye(C, components))
         # Intercept, column now, its 12 h change, the forecast so far, carried profiles, two rings.
-        # Later passes also keep the profiles that the first pass saw.
-        self.counts = [1 + 3 * C + (C - 5) * (1 + (p > 0)) + 2 * len(rows) * components for p in range(passes)]
+        # Later passes also keep the profiles that the first pass saw. Last come the core and its ring.
+        extra = C + len(rows) * components if core else 0
+        self.counts = [1 + 3 * C + (C - 5) * (1 + (p > 0)) + 2 * len(rows) * components + extra
+                       for p in range(passes)]
         for p, count in enumerate(self.counts):
             self.register_buffer(f"weight{p}", torch.zeros(len(lat), count, C))
         # The passes in use. Only the fit lowers it, while the later ones have no weights yet.
@@ -107,32 +110,42 @@ class LocalPropagator(nn.Module):
         near = q.flatten(0, 1).index_select(0, at.flatten()).view(h, cells, -1, k)
         return (near - q[:, :, None]).flatten(2)
 
-    def predictors(self, p, x, dx, forecast, carried, first):
+    def predictors(self, p, x, dx, forecast, carried, first, gap=None):
         """[H, B*W, counts[p]] predictors of pass p from the tokens of encoded fields."""
         blocks = [x.new_ones(*x.shape[:2], 1), x, dx, forecast, carried, self.ring(x)]
         blocks += [first, self.ring(forecast - x)] if p else [self.ring(dx)]
+        if gap is not None:
+            blocks += [gap, self.ring(gap)]
         return torch.cat(blocks, -1)
 
-    def passes(self, x, dx, guess, carried, follow):
-        """Yield (pass, predictors, forecast before that pass) and advance by the fitted weights."""
+    def passes(self, x, dx, guess, carried, follow, outlook=None):
+        """Yield (pass, predictors, forecast before that pass) and advance by the fitted weights.
+
+        The core enters as the gap between its forecast `outlook` and the
+        forecast so far. The gap is a constant for the gradient. That is the
+        same as giving the core the gradient of the fitted forecast, instead
+        of none at all.
+        """
         b, _, h, w = x.shape
         now, change, first = tokens(x), tokens(dx), tokens(carried)
         forecast, latest = guess, carried
         for p in range(self.active):
             if p:
                 latest = follow(forecast)
-            rows = self.predictors(p, now, change, tokens(forecast), tokens(latest) if p else first, first)
+            gap = None if outlook is None else tokens((outlook - forecast).detach())
+            rows = self.predictors(p, now, change, tokens(forecast), tokens(latest) if p else first, first, gap)
             yield p, rows, forecast, latest
             forecast = forecast + (rows @ getattr(self, f"weight{p}")).view(h, b, w, C).permute(1, 3, 0, 2)
         yield self.active, None, forecast, latest
 
-    def forward(self, x, dx, guess, carried, follow):
+    def forward(self, x, dx, guess, carried, follow, outlook=None):
         """The corrected forecast [B,83,H,W] and the profiles carried by its last wind [B,78,H,W].
 
         follow(forecast) returns the profiles carried by the mean of the
-        present wind and that of an encoded forecast.
+        present wind and that of an encoded forecast. outlook is the encoded
+        forecast of the dynamical core, for a module that was made with it.
         """
-        for _, _, forecast, latest in self.passes(x, dx, guess, carried, follow):
+        for _, _, forecast, latest in self.passes(x, dx, guess, carried, follow, outlook):
             pass
         return forecast, latest
 
@@ -144,6 +157,11 @@ def _solve(moment, cross, count, ridge):
                         for a, b in zip(moment, cross)]).float()
 
 
+def iterations(net):
+    """Number of iterated forecasts that choose a ridge. A core makes each of them several times slower."""
+    return 32 if net.core is None else 8
+
+
 @torch.no_grad()
 def _iterated(net, archive, starts, steps):
     """Mean error of the first guess over its first `steps` repetitions, in anomaly units."""
@@ -151,9 +169,9 @@ def _iterated(net, archive, starts, steps):
     old, now = torch.from_numpy(archive.state[np.stack((starts - 1, starts), 1)]).to(device).unbind(1)
     times = archive.time[starts][:, None] + np.arange(-1, steps + 1) * DT
     phases = clock(times.ravel()).reshape(len(starts), steps + 2, 8).to(device)
-    total = 0.
+    total, ahead = 0., net.stored_outlook(archive, starts)
     for k in range(1, steps + 1):
-        first = net.first_guess(old, now, phases[:, k - 1:k + 2])
+        first = net.first_guess(old, now, phases[:, k - 1:k + 2], ahead if k == 1 else None)
         truth = net.encode(torch.from_numpy(archive.state[starts + k]).to(device), phases[:, k + 1])
         error = ((first - truth).square() * net.area).sum((-2, -1)).mean(0).sqrt().mean()
         if not torch.isfinite(error):
@@ -184,7 +202,7 @@ def fit(net, archive, ids, count):
     long = late[late + STEPS <= last + 1]
     if not len(long):
         raise ValueError("Too few training starts to select the ridge")
-    long = long[np.linspace(0, len(long) - 1, min(len(long), 32), dtype=int)]
+    long = long[np.linspace(0, len(long) - 1, min(len(long), iterations(net)), dtype=int)]
     tool, (h, w) = net.local, net.shape
     area = net.area[0, 0] / net.area.sum()
     batch = max(1, min(16, 1_000_000 // (h * w)))
@@ -202,7 +220,7 @@ def fit(net, archive, ids, count):
         """Predictors [H, cells, count] of one pass and what the forecast before it misses."""
         frames, phases, _ = archive.batch(block, 1)
         old, now, after = frames.unbind(1)
-        for p, left, forecast, _ in net.passes(old, now, phases):
+        for p, left, forecast, _ in net.passes(old, now, phases, net.stored_outlook(archive, block)):
             if p == wanted:
                 break
         return left, tokens(net.encode(after, phases[:, 2]) - forecast)

@@ -15,7 +15,7 @@ STATS = ('background', 'scale', 'rho')
 # Architecture keys that later versions added, with the value that leaves the feature out.
 LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='float32', local_kernel=0,
              local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
-             places=0)
+             places=0, core_truncation=0, core_step=1800)
 
 
 def digest(path):
@@ -73,6 +73,24 @@ def load(path, adapter=None):
                          {k: s[k] for k in STATS})
     net.load_state_dict(s, strict=True)
     return net.eval(), cfg
+
+
+def with_core(net, arch):
+    """A network that was trained without a dynamical core, in an architecture that has one.
+
+    Its weights stay. The regressions of the first guess, which now read the
+    core, start at zero and must be fitted again.
+    """
+    core = ('core_truncation', 'core_step')
+    if net.core is not None or not arch['core_truncation'] or any(
+            arch[k] != v for k, v in net.arch.items() if k not in core):
+        raise ValueError('Base and new architecture differ')
+    grown = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,
+                           {k: getattr(net, k) for k in STATS})
+    state = grown.state_dict()
+    state.update({k: v for k, v in net.state_dict().items() if v.shape == state[k].shape})
+    grown.load_state_dict(state, strict=True)
+    return grown
 
 
 @torch.no_grad()

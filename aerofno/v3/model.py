@@ -11,7 +11,8 @@ from ..atlas_sphere import SphericalOperator, Trajectory
 from ..quarter import RingKernel, algebraic, symmetric
 from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
-from .data import C, LEVELS, _axes, channels
+from .data import C, LEVELS, RELIEF, _axes, channels
+from .dynamics import Core
 from .experts import HierarchicalMoE, Modulation, WideLayer
 from .links import Links, blocks
 from .local import LocalPropagator, geocyclic
@@ -100,7 +101,10 @@ class SphereForecast(nn.Module):
     propagator inside the span of its modes when propagator_modes is positive,
     and corrected at every cell by a fitted local regression when
     local_components is positive, and by one of its own for every cell when
-    cell_components is positive.
+    cell_components is positive. With core_truncation positive, both kinds of
+    regressions also read the forecast of a dynamical core, less its mean
+    error, and the network is told how far that forecast departs from the
+    first guess.
     `prior` is the spread that the first guess leaves per variable, and per
     cell with cell corrections.
     `innovation` is the spread of damped persistence. The objective is
@@ -160,7 +164,7 @@ class SphereForecast(nn.Module):
         self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
                              .expand(h,w).contiguous(),persistent=False)
         self.seasonal=cfg['seasonal_routing']
-        self.guess=self.local=self.cells=None
+        self.guess=self.local=self.cells=self.core=None
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
         self.field=SphereNoise(lat,w,cfg['noise_degree'],cfg['noise_lengths_km'])
@@ -199,11 +203,13 @@ class SphereForecast(nn.Module):
         if cfg['local_components']:
             if self.guess is None:
                 raise ValueError('The local first guess corrects a propagator: set propagator_modes')
-            self.local=LocalPropagator(lat,w,cfg['local_components'],cfg['local_passes'],self.poles)
+            self.local=LocalPropagator(lat,w,cfg['local_components'],cfg['local_passes'],self.poles,
+                                       bool(cfg['core_truncation']))
         if cfg['cell_components']:
             if self.local is None:
                 raise ValueError('The cell corrections follow the local first guess: set local_components')
-            self.cells=CellPropagator(lat,w,cfg['cell_components'],cfg['cell_around'],self.poles)
+            self.cells=CellPropagator(lat,w,cfg['cell_components'],cfg['cell_around'],self.poles,
+                                      bool(cfg['core_truncation']))
             # What the first guess leaves to the network then differs from cell to cell.
             self.prior=self.prior.expand(C,h,w).clone()
         self.named=list(cfg['concepts'])
@@ -247,6 +253,14 @@ class SphereForecast(nn.Module):
                 raise ValueError("places belong to the modulation of the 'dense' trunk")
             for stage in self.stages:
                 stage.modulation.locate(h*w,cfg['places'])
+        if cfg['core_truncation']:
+            if self.local is None:
+                raise ValueError('The core enters through the local first guess: set local_components')
+            self.core=Core(lat,w,RELIEF*self.static[5],cfg['core_truncation'],cfg['core_step'])
+            # Mean error of the core at every cell over the year and at 00 and 12 UTC, in encoded units.
+            self.register_buffer('drift',torch.zeros(8,C*h*w))
+            self.advice=linear(C,d,bias=False)
+            nn.init.zeros_(self.advice.weight)
 
     @torch.no_grad()
     def install(self,fitted):
@@ -299,40 +313,61 @@ class SphereForecast(nn.Module):
         advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
         return (advected-current[:,5:])/self.scale[5:]
 
-    def _local_inputs(self,old,now,calendar,x,dx,guess):
+    def stored_outlook(self,archive,ids):
+        """The core forecasts that the archive holds for the analyses `ids`, or None."""
+        if self.core is None:
+            return None
+        ahead=archive.stored_outlook(ids)
+        return None if ahead is None else ahead.to(self.area.device)
+
+    def outlook(self,now,calendar,ahead=None):
+        """Encoded forecast of the core less its mean error, or None without a core.
+
+        ahead is the physical forecast of the core from the state now, where
+        that is known already.
+        """
+        if self.core is None:
+            return None
+        with torch.no_grad():
+            ahead=self.core(now) if ahead is None else ahead
+            return self.encode(ahead,calendar[:,2])-(calendar[:,2]@self.drift).view_as(now)
+
+    def _local_inputs(self,old,now,calendar,x,dx,guess,outlook=None):
         def follow(forecast):
             # Trajectories extrapolate from a pair of states. This earlier state makes
             # them use the forecast wind on arrival and the mean of both winds halfway.
             return self.carried(2*now-self.decode(forecast,calendar[:,2]),now)
-        return x,dx,guess,self.carried(old,now),follow
+        return x,dx,guess,self.carried(old,now),follow,outlook
 
-    def passes(self,old,now,calendar):
+    def passes(self,old,now,calendar,ahead=None):
         """The passes of the local first guess for two physical states, for its fit."""
         x=self.encode(now,calendar[:,1])
         dx=x-self.encode(old,calendar[:,0])
-        return self.local.passes(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0]))
+        outlook=self.outlook(now,calendar,ahead)
+        return self.local.passes(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0],outlook))
 
-    def first_guess(self,old,now,calendar):
+    def first_guess(self,old,now,calendar,ahead=None):
         """First guess of the next encoded state from two physical states."""
         x=self.encode(now,calendar[:,1])
-        return self._guess(old,now,calendar,x,x-self.encode(old,calendar[:,0]))[0]
+        return self._guess(old,now,calendar,x,x-self.encode(old,calendar[:,0]),self.outlook(now,calendar,ahead))[0]
 
-    def _guess(self,old,now,calendar,x,dx):
+    def _guess(self,old,now,calendar,x,dx,outlook=None):
         """The first guess, what it adds to damped persistence, and the profiles carried by its wind."""
         first,change=self.broad_guess(x,dx)
         if self.local is None:
             return first,change,None
-        better,carried=self.local(*self._local_inputs(old,now,calendar,x,dx,first))
+        better,carried=self.local(*self._local_inputs(old,now,calendar,x,dx,first,outlook))
         if self.cells is not None:
-            better=better+self.cells(x,dx,better,calendar[:,1])
+            better=better+self.cells(x,dx,better,calendar[:,1],outlook)
         return better,change+(better-first),carried
 
-    def shared_guess(self,old,now,calendar):
+    def shared_guess(self,old,now,calendar,ahead=None):
         """The first guess without the cell corrections, and the inputs of these, for their fit."""
         x=self.encode(now,calendar[:,1])
         dx=x-self.encode(old,calendar[:,0])
-        first=self.local(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0]))[0]
-        return first,(x,dx,first,calendar[:,1])
+        outlook=self.outlook(now,calendar,ahead)
+        first=self.local(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0],outlook))[0]
+        return first,(x,dx,first,calendar[:,1],outlook)
 
     def broad_guess(self,x,dx):
         """The first guess without its local correction, and the part of it that the propagator adds.
@@ -371,14 +406,15 @@ class SphereForecast(nn.Module):
             return checkpoint(self.stages[i],*args,use_reentrant=False)
         return self.stages[i](*args)
 
-    def forward(self,old,now,calendar,lead,noise=None,guide=None,known=None):
+    def forward(self,old,now,calendar,lead,noise=None,guide=None,known=None,ahead=None):
         """Return the encoded sample [B,83,H,W], the expert balance loss and the concepts.
 
         noise is [B,K,H,W] from aerofno.v3.noise.Stream. Without it the
         transition is deterministic, which is only meant for inspection.
         The concepts [B,12,n] are those that the network states itself, or
         None without a concept layer. Where the boolean known [B,12,n] is
-        true, the later stages are told guide [B,12,n] instead.
+        true, the later stages are told guide [B,12,n] instead. ahead is
+        the forecast of the dynamical core from the state now, if it is known.
         """
         if (old.shape!=now.shape or now.ndim!=4 or now.shape[1:]!=(C,*self.shape)
                 or calendar.shape!=(len(now),3,8)):
@@ -402,9 +438,13 @@ class SphereForecast(nn.Module):
         with half(enabled=self.half):
             h=self.lift(z.permute(0,2,3,1),lead).float()
             with half(enabled=False):
-                first,change,delta=self._guess(old,now,calendar,x,dx)
+                outlook=self.outlook(now,calendar,ahead)
+                first,change,delta=self._guess(old,now,calendar,x,dx,outlook)
             if change is not None:
                 h=h+self.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
+            if outlook is not None:
+                gap=((outlook-first).detach()/self.prior).clamp(-5,5)
+                h=h+self.advice(gap.permute(0,2,3,1),lead)
             if noise is not None:
                 h=h+self.stir(noise,lead)
             # Annual and semiannual phase of the valid time, for the routers or the modulation only.

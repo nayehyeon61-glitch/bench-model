@@ -20,7 +20,8 @@ correction left to the network is measured on that tenth too. The dictionary
 itself is the untrained POD basis that the paper uses as a baseline and
 equates with the linear inverse model of Penland and Sardeshmukh (1995). The
 paper's own proposal, a dictionary trained on the forecasts of a dynamical
-core, needs such a core and is not implemented here.
+core, is not implemented here. The core in dynamics.py enters the regressions
+that follow this propagator with its forecast itself.
 """
 import math
 

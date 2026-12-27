@@ -5,6 +5,7 @@ state.npy uses [time, channel, latitude, longitude], float32 and SI units.
 The rain channel is accumulation in metres during the preceding 12 hours.
 """
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ C = 5 + 6 * len(LEVELS)
 REGIONS = ("Asia", "Europe", "Africa", "North America", "South America", "Oceania",
            "Antarctica", "Pacific", "Atlantic", "Indian", "Arctic", "Southern")
 DT = np.timedelta64(12, "h")
+RELIEF = 1800  # m, the unit of the surface height in the last field of the static geography
 
 
 def channels():
@@ -98,6 +100,13 @@ class Archive:
             self.surface = np.load(path, mmap_mode="r", allow_pickle=False)
             if self.surface.shape != (nt, h, w) or self.surface.dtype != np.float32:
                 raise ValueError("Expected float32 surface_pressure.npy [T,H,W] in Pa")
+        path = root / "outlook.npy"
+        self.outlook = self.outlook_settings = None
+        if path.exists():
+            self.outlook = np.load(path, mmap_mode="r", allow_pickle=False)
+            self.outlook_settings = json.loads((root / "outlook.json").read_text())
+            if self.outlook.shape != self.state.shape or self.outlook.dtype != np.float32:
+                raise ValueError("Expected float32 outlook.npy [T,83,H,W]")
 
     def starts(self, start, stop, steps):
         """Issue indices such that *all* history and targets lie in [start,stop)."""
@@ -116,6 +125,20 @@ class Archive:
         if (at >= len(self.time)).any() or not np.array_equal(self.time[at], wanted):
             raise ValueError("The archive lacks an analysis at a requested time")
         return at
+
+    def stored_outlook(self, ids):
+        """Forecasts of the dynamical core from the analyses `ids`, or None without them.
+
+        aerofno.v3.dynamics writes them, so that the fits and the first step
+        of a rollout need not run the core on the same analyses many times.
+        """
+        if self.outlook is None:
+            return None
+        x = self.outlook[np.atleast_1d(ids)]
+        # A complete state has no channel of zeros: frames that nobody computed do.
+        if not np.isfinite(x).all() or not x[:, 1].all():
+            return None
+        return torch.from_numpy(x)
 
     def batch(self, ids, steps):
         """Return physical states, calendar terms and optional target-only pressure.
@@ -213,7 +236,7 @@ def make_grid(source, lat, lon):
     local = np.zeros((*dry.shape, 13), np.float32)
     np.put_along_axis(local, land[..., None], dry[..., None], axis=-1)
     np.put_along_axis(local, sea[..., None], 1 - dry[..., None], axis=-1)
-    local[..., 12] = height / 1800
+    local[..., 12] = height / RELIEF
     local = _aggregate(local, sy, lat, 0)
     local = _aggregate(local, sx, lon, 1, periodic=True)
     regions = np.ascontiguousarray(local[..., :12], dtype=np.float32)

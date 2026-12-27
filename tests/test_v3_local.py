@@ -4,8 +4,9 @@ import pytest
 import torch
 
 from aerofno.v3 import checkpoint
-from aerofno.v3.codec import area_weights
+from aerofno.v3.codec import area_weights, transform
 from aerofno.v3.data import Archive, C, LEVELS, channels, clock
+from aerofno.v3.dynamics import fit_drift
 from aerofno.v3.local import LocalPropagator, fit, geocyclic, neighbours, tokens
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.noise import Stream
@@ -196,6 +197,51 @@ def test_fit_finds_transport_that_the_broad_guess_misses(travelling, tmp_path):
         net.install_local(dict(fitted, weight1=fitted['weight1'][:2]))
 
 
+class Oracle(torch.nn.Module):
+    """In place of the core: the movement of `travelling` without its noise."""
+
+    def __init__(self, h, w):
+        super().__init__()
+        columns = neighbours((np.arange(h) + .5) * 180 / h - 90, w, False)[1]
+        self.source = torch.where(torch.arange(h)[:, None] < h // 2, columns[3], columns[4])
+
+    def forward(self, now):
+        return squared(8. + .9 * (transform(now) - 8.).gather(-1, self.source.expand(now.shape)))
+
+
+def squared(x):
+    """Inverse of transform, without the limits of physical."""
+    x = x.clone()
+    for block in (slice(4, 5), slice(18, 31)):
+        x[:, block] = x[:, block] ** 2 / 1000
+    return x
+
+
+def test_fit_reads_the_core_without_its_mean_error(travelling):
+    net, archive, cfg, floor = travelling
+    stats = {k: getattr(net, k) for k in checkpoint.STATS}
+    twin = SphereForecast(dict(net.arch, core_truncation=3), archive.lat, archive.lon, net.static, net.regions, stats)
+    twin.core = Oracle(*net.shape)
+    ids = archive.starts(archive.time[0], archive.time[-1] + np.timedelta64(12, 'h'), 1)
+    # The stored forecasts know half of what nothing else can know, and err by a constant at every cell.
+    state = torch.from_numpy(np.array(archive.state))
+    half = .5 * (transform(twin.core(state[:-1])) + transform(state[1:]))
+    error = .5 * torch.randn(net.shape, generator=torch.Generator().manual_seed(5))
+    archive.outlook = squared(torch.cat((half + error, half[-1:]))).numpy()
+    drift = fit_drift(twin, archive, ids, 5000)
+    torch.testing.assert_close((drift[0] * twin.scale.flatten().repeat_interleave(128)).view(C, 8, 16),
+                               error.expand(C, -1, -1), atol=.12, rtol=0)
+    twin.drift.copy_(drift)
+    # The fit takes the present drift into account.
+    torch.testing.assert_close(fit_drift(twin, archive, ids, 5000), drift, atol=1e-3, rtol=1e-3)
+    fitted, report = fit(twin, archive, ids, 5000)
+    assert report['predictors'] == twin.local.counts == [n + C + 16 for n in net.local.counts]
+    # Together with the transport that the regression finds by itself, half of the noise tells the rest.
+    assert (fitted['spread'].flatten().numpy() < .5 * floor).all()
+    with pytest.raises(ValueError, match='one full year'):
+        fit_drift(twin, archive, ids[:100], 100)
+
+
 def test_local_parts_start_without_effect_and_train(tiny):
     net, data, cfg = tiny
     old, now = data.batch([1], 0)[0].unbind(1)
@@ -257,7 +303,7 @@ def test_the_second_trajectories_use_the_forecast_wind(tiny):
     old[:, 31:57] = 0
     calendar = clock(data.time[0:3])[None]
     x = twin.encode(now, calendar[:, 1])
-    *_, follow = twin._local_inputs(old, now, calendar, x, x, x)
+    *_, follow, _ = twin._local_inputs(old, now, calendar, x, x, x)
     steady = twin.encode(now, calendar[:, 2])
     torch.testing.assert_close(follow(steady), twin.carried(now, now), rtol=1e-3, atol=1e-3)
     assert (follow(steady) - twin.carried(old, now)).abs().max() > .1

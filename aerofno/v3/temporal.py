@@ -70,7 +70,7 @@ class TimeLinear(nn.Linear):
 
 
 # Branches that an imported Atlas backbone lacks, besides the experts.
-ADDED=('stir.','spark.','hint.','survey.','concept.','inform.','entry_norm.','loop_norm.')
+ADDED=('stir.','spark.','hint.','advice.','survey.','concept.','inform.','entry_norm.','loop_norm.')
 IN_STAGES=('.moe.','.moe_gain','.wide.','.modulation.','.few.','.near.','.links.')
 
 

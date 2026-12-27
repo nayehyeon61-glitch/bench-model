@@ -110,6 +110,10 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     times = archive.time[ids, None] + np.arange(-1, steps+1)*DT
     phases = clock(times.ravel()).reshape(len(ids), steps+2, 8).to(device).repeat_interleave(m, 0)
     stream = Stream(net, len(ids)*m, steps, generator)
+    # Forecasts of the dynamical core from the analyses may be stored. All members start alike.
+    ahead = net.stored_outlook(archive, ids)
+    if ahead is not None:
+        ahead = ahead.repeat_interleave(m, 0)
     # Scores are in units of the spread of damped persistence, not of net.prior, so that
     # runs with different first guesses optimize and report the same quantity.
     channel = channel_weights(cfg).to(device) / net.innovation.flatten()
@@ -130,7 +134,7 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
             known = torch.rand(truth.shape, generator=generator, device=device) < teach
             told = (truth.repeat_interleave(m, 0), known.repeat_interleave(m, 0))
         noise = None if silent else stream.next()
-        sample, balance, stated = net(old, now, calendar, k, noise, *told)
+        sample, balance, stated = net(old, now, calendar, k, noise, *told, ahead=ahead if k == 1 else None)
         pred = net.decode(sample, calendar[:, 2])
         grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
         score = ensemble_score(grouped, encoded, area, channel, fair).mean()
