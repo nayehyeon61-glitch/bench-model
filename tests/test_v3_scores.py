@@ -123,3 +123,49 @@ def test_case_pattern_takes_blocks_of_consecutive_issue_times():
     np.testing.assert_array_equal(cases(times, "2020-01-01T00", "2020-01-03T00"), [0, 1, 2, 3])
     with pytest.raises(ValueError):
         cases(times, "2020-01-01T00", "2020-01-03T00", 2, 3)
+
+
+def test_climatological_ensemble_pools_the_same_dates_of_earlier_years(tmp_path):
+    from types import SimpleNamespace
+
+    from aerofno.v3 import climatology
+    from aerofno.v3.data import LEVELS
+
+    times = climatology.pool(np.datetime64("2020-02-29T12"), [2011, 2012], 1)
+    assert [str(t) for t in times] == ["2011-02-27T12", "2011-02-28T12", "2011-03-01T12",
+                                       "2012-02-27T12", "2012-02-28T12", "2012-02-29T12"]
+    with pytest.raises(ValueError):
+        climatology.pool(np.datetime64("2020-02-29T12"), [], 1)
+
+    # Every state is a constant field that holds its own index, so the scores reveal which states were used.
+    names, units = channels()
+    time = np.datetime64("2018-12-28T00", "h") + np.arange(770) * np.timedelta64(12, "h")
+    np.savez(tmp_path / "coords.npz", time=time, lat=(np.arange(4) + .5) * 45 - 90, lon=np.arange(8) * 45.,
+             levels=LEVELS, names=names, units=units)
+    state = np.lib.format.open_memmap(tmp_path / "state.npy", mode="w+", dtype=np.float32, shape=(770, C, 4, 8))
+    state[:] = np.arange(770, dtype=np.float32)[:, None, None, None]
+    state.flush()
+    like = Scorecard(np.array(["2020-01-05T00", "2020-01-08T12"], dtype="datetime64[h]"), [12, 48], 3)
+    like.save(tmp_path / "like.npz")
+    args = SimpleNamespace(data=tmp_path, like=tmp_path / "like.npz", out=tmp_path / "out" / "card.npz",
+                           first_year=2019, last_year=2019, window=1, label="climate")
+    climatology.run(args)
+    card_ = Scorecard.load(args.out)
+    assert card_.members == 3 and card_.label == "climate" and np.array_equal(card_.init, like.init)
+    for row, init in enumerate(like.init):
+        for j, hours in enumerate((12, 48)):
+            valid = init + np.timedelta64(hours, "h")
+            truth = np.searchsorted(time, valid)
+            # Same date and hour one year earlier is 730 states back, and a day is two states.
+            pooled = truth - 730 + np.array([-2, 0, 2])
+            np.testing.assert_allclose(card_.mse[row, j], (pooled.mean() - truth) ** 2)
+            np.testing.assert_allclose(card_.var[row, j], pooled.var(ddof=1))
+            np.testing.assert_allclose(card_.crps[row, j], np.abs(pooled - truth).mean()
+                                       - np.abs(pooled[:, None] - pooled).sum() / (2 * 9))
+    # A pool that reaches the issue time would use information that a forecaster does not have.
+    args.first_year = args.last_year = 2020
+    with pytest.raises(ValueError, match="precede"):
+        climatology.run(args)
+    args.first_year = args.last_year = 2017
+    with pytest.raises(ValueError, match="lacks"):
+        climatology.run(args)
