@@ -16,7 +16,7 @@ from aerofno.v3.objective import channel_weights, ensemble_score, pool, rollout,
 from aerofno.v3.physics import Physics
 from aerofno.v3.predict import _update, trajectories
 from aerofno.v3.scores import crps
-from aerofno.v3.temporal import TimeLinear, configure, is_adapter
+from aerofno.v3.temporal import TimeLinear, configure, extend, is_adapter
 from aerofno.v3.train import reshuffled, schedule, update, validate_config
 
 
@@ -37,6 +37,29 @@ def test_exact_knot_interpolation_and_gradient_support():
     for step in (0,31):
         with pytest.raises(ValueError):
             layer(x,step)
+
+
+def test_later_knots_can_inherit_what_short_rollouts_learned(tiny):
+    layer = TimeLinear(4,3,rank=2,alpha=4,knot_hours=[12,24,48,120,360])
+    with torch.no_grad():
+        layer.B[0].fill_(1.)
+        layer.B[1].fill_(2.)
+        layer.B[2].fill_(3.)
+    layer.extend(1)
+    assert (layer.B == 1).all()
+    with torch.no_grad():
+        layer.B[1].fill_(2.)
+        layer.B[2].fill_(3.)
+    # Three steps reach into the interval that ends at the 48 h knot.
+    layer.extend(3)
+    torch.testing.assert_close(layer.B.detach()[:, 0, 0], torch.tensor([1., 2., 3., 3., 3.]))
+    layer.extend(30)
+    torch.testing.assert_close(layer.B.detach()[:, 0, 0], torch.tensor([1., 2., 3., 3., 3.]))
+    net = tiny[0]
+    with torch.no_grad():
+        net.lift.B[0].fill_(.5)
+    extend(net, 1)
+    assert (net.lift.B == .5).all()
 
 
 @pytest.mark.parametrize('mode', ['joint','backbone','lora','transfer'])
@@ -96,10 +119,10 @@ def test_two_step_recurrence_and_adapter_gradients(tiny):
     torch.testing.assert_close(states[1], states[3])
 
 
-def test_training_needs_two_members_and_validation_is_reproducible(tiny):
+def test_training_needs_a_member_and_validation_is_reproducible(tiny):
     net, data, cfg = tiny
     with pytest.raises(ValueError):
-        rollout(net.train(), data, [1], 1, cfg, Physics(LEVELS), members=1)
+        rollout(net.train(), data, [1], 1, cfg, Physics(LEVELS), members=0)
     first = validate(net, data, [1, 2], 2, cfg)
     assert first == validate(net, data, [1, 2], 2, cfg)
     assert len(first[1]) == 2 and all(np.isfinite(first[1]))

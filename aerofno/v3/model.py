@@ -9,16 +9,29 @@ from torch.utils.checkpoint import checkpoint
 
 from ..atlas_sphere import SphericalOperator, Trajectory
 from ..quarter import RingKernel, algebraic, symmetric
+from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, _axes, channels
-from .experts import HierarchicalMoE
+from .experts import HierarchicalMoE, Modulation, WideLayer
+from .links import Links, blocks
+from .local import LocalPropagator, geocyclic
 from .noise import Memory, SphereNoise
 from .propagator import Propagator
 from .temporal import TimeLinear
 
 
 class Stage(nn.Module):
-    """A-D keep Atlas's regional attention and manifold parametrizations."""
+    """A-D keep Atlas's regional attention and manifold parametrizations.
+
+    The routed trunk sends every token through a few of its narrow experts.
+    The dense trunk has one wide layer that every token uses in full, and
+    region, season and noise act on the normalized latent instead: see
+    Modulation. Matrix products then dominate the cost, not the dispatch.
+
+    With local_kernel above zero, a convolution of that size reads a few
+    projected channels around every cell before the operators and the wide
+    layer or the experts see it.
+    """
     def __init__(self, index, cfg, linear):
         super().__init__()
         self.index=index
@@ -30,14 +43,36 @@ class Stage(nn.Module):
         self.wave=RingKernel(8,cfg['modes'])
         self.map=linear(d,12)
         self.project=linear(d+20,d)
-        self.moe=HierarchicalMoE(d,cfg['hidden'],cfg['groups'],cfg['experts'],
-                                cfg['top_groups'],cfg['top_experts'],cfg['chunk'],linear,
-                                cfg['seasonal_routing'])
+        self.dense=cfg['trunk']=='dense'
+        if self.dense:
+            self.wide=WideLayer(d,cfg['hidden'],linear)
+            noises=len(cfg['noise_lengths_km'])
+            few=partial(linear,rank=min(cfg['rank'],noises),bias=False)
+            self.modulation=Modulation(d,noises,cfg['seasonal_routing'],few)
+        else:
+            self.moe=HierarchicalMoE(d,cfg['hidden'],cfg['groups'],cfg['experts'],
+                                    cfg['top_groups'],cfg['top_experts'],cfg['chunk'],linear,
+                                    cfg['seasonal_routing'])
         self.moe_gain=nn.Parameter(torch.tensor(.1))
+        self.near=self.links=None
 
-    def forward(self,h,pool,regions,lead,season=None,tilt=None):
+    def reach(self,width,kernel,poles):
+        """Add the local mixing. It starts at zero, so the stage starts as without it."""
+        self.poles=poles
+        self.few=nn.Linear(width,min(32,width),bias=False)
+        self.near=nn.Conv2d(self.few.out_features,width,kernel,bias=False)
+        nn.init.zeros_(self.near.weight)
+
+    def forward(self,h,pool,regions,lead,season=None,tilt=None,noise=None,globe=None):
         b,n,m,d=h.shape
         x=self.norm(h)
+        if self.dense:
+            x=self.modulation(x,regions,lead,season,tilt,noise)
+        if self.near is not None:
+            padded=geocyclic(self.few(x).permute(0,3,1,2),self.near.kernel_size[0]//2,self.poles)
+            x=x+self.near(padded).permute(0,2,3,1)
+        if self.links is not None:
+            x=x+self.links(x,*globe)
         q,k,v=self.qkv(pool@x.flatten(1,2)+self.token,lead).chunk(3,-1)
         context=((q@k.transpose(-1,-2))*.25).softmax(-1)@v
         update=regions.flatten(0,1)@torch.einsum('brc,rcd->brd',context,self.expert)
@@ -45,6 +80,9 @@ class Stage(nn.Module):
         a,c=self.map(x,lead).chunk(2,-1)
         features=torch.cat((x,wave,symmetric(self.index,a),algebraic(self.index,c)),-1)
         shared=h+.5*F.silu(self.project(features,lead))+.15*update.view_as(h)
+        if self.dense:
+            # No routing, hence no balance loss.
+            return shared+self.moe_gain.tanh()*self.wide(x,lead),h.new_zeros(())
         residual,aux=self.moe(x,regions,lead,season,tilt)
         return shared+self.moe_gain.tanh()*residual,aux
 
@@ -59,8 +97,12 @@ class SphereForecast(nn.Module):
 
     The sample is a first guess plus `prior` times the network output. The
     first guess is the damped persistence rho * x, replaced by a fitted linear
-    propagator inside the span of its modes when propagator_modes is positive.
-    `prior` is the spread that the first guess leaves per variable.
+    propagator inside the span of its modes when propagator_modes is positive,
+    and corrected at every cell by a fitted local regression when
+    local_components is positive, and by one of its own for every cell when
+    cell_components is positive.
+    `prior` is the spread that the first guess leaves per variable, and per
+    cell with cell corrections.
     `innovation` is the spread of damped persistence. The objective is
     measured in that unit, so it does not change with the first guess.
 
@@ -86,6 +128,10 @@ class SphereForecast(nn.Module):
         self.arch=dict(cfg)
         self.poles=bool(np.isclose(lat[0],-90.,rtol=0,atol=2e-5))
         self.use_checkpoint=cfg['checkpoint_stages']
+        if cfg['trunk'] not in ('routed','dense') or cfg['precision'] not in ('float32','bf16'):
+            raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
+        # Half precision covers the trunk only. The first guess and the readout stay in float32.
+        self.half=cfg['precision']=='bf16'
         d=cfg['width']
         self.harm=cfg['harmonics']
         if d<8 or d%4 or not 1<=self.harm<=d or not 1<=cfg['modes']<=w//2+1:
@@ -114,7 +160,7 @@ class SphereForecast(nn.Module):
         self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
                              .expand(h,w).contiguous(),persistent=False)
         self.seasonal=cfg['seasonal_routing']
-        self.guess=None
+        self.guess=self.local=self.cells=None
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
         self.field=SphereNoise(lat,w,cfg['noise_degree'],cfg['noise_lengths_km'])
@@ -150,6 +196,16 @@ class SphereForecast(nn.Module):
             nn.init.zeros_(self.hint.weight)
             if 'operator' in stats:
                 self.install(stats)
+        if cfg['local_components']:
+            if self.guess is None:
+                raise ValueError('The local first guess corrects a propagator: set propagator_modes')
+            self.local=LocalPropagator(lat,w,cfg['local_components'],cfg['local_passes'],self.poles)
+        if cfg['cell_components']:
+            if self.local is None:
+                raise ValueError('The cell corrections follow the local first guess: set local_components')
+            self.cells=CellPropagator(lat,w,cfg['cell_components'],cfg['cell_around'],self.poles)
+            # What the first guess leaves to the network then differs from cell to cell.
+            self.prior=self.prior.expand(C,h,w).clone()
         self.named=list(cfg['concepts'])
         if self.named:
             names=channels()[0]
@@ -174,21 +230,55 @@ class SphereForecast(nn.Module):
         if self.loops>1:
             self.entry_norm=nn.RMSNorm(d)
             self.loop_norm=nn.RMSNorm(d)
+        kernel=cfg['local_kernel']
+        if type(kernel) is not int or kernel<0 or (kernel and (kernel%2==0 or kernel<3 or kernel//2>=h)):
+            raise ValueError('local_kernel must be zero or an odd size of at least three cells')
+        if kernel:
+            for stage in self.stages:
+                stage.reach(d,kernel,self.poles)
+        if cfg['links']:
+            pool,distance=blocks(lat,lon,self.area.expand(1,1,h,w)[0,0])
+            self.register_buffer('block_pool',pool,persistent=False)
+            self.register_buffer('block_distance',distance,persistent=False)
+            for stage in self.stages:
+                stage.links=Links(d,cfg['links'],len(pool))
+        if cfg['places']:
+            if not self.stages[0].dense:
+                raise ValueError("places belong to the modulation of the 'dense' trunk")
+            for stage in self.stages:
+                stage.modulation.locate(h*w,cfg['places'])
 
     @torch.no_grad()
     def install(self,fitted):
         """Adopt a fitted propagator and the spread that it leaves to the network."""
         if self.guess is None:
             raise ValueError('This architecture has no propagator')
+        self._adopt(self.guess,'propagator',('modes','feature_scale','operator'),fitted)
+
+    def _adopt(self,part,label,names,fitted):
         spread=fitted['spread'].to(self.prior)
-        if spread.shape!=self.prior.shape or not spread.isfinite().all() or (spread<=0).any():
-            raise ValueError('Invalid spread around the propagator')
-        for name in ('modes','feature_scale','operator'):
-            buffer,value=getattr(self.guess,name),fitted[name]
+        if spread.shape not in ((C,1,1),self.prior.shape) or not spread.isfinite().all() or (spread<=0).any():
+            raise ValueError(f'Invalid spread around the {label}')
+        for name in names:
+            buffer,value=getattr(part,name),fitted[name]
             if value.shape!=buffer.shape or not value.isfinite().all():
-                raise ValueError(f'Invalid propagator {name}')
+                raise ValueError(f'Invalid {label} {name}')
             buffer.copy_(value)
         self.prior.copy_(spread)
+
+    @torch.no_grad()
+    def install_local(self,fitted):
+        """Adopt a fitted local correction and the spread that it leaves to the network."""
+        if self.local is None:
+            raise ValueError('This architecture has no local first guess')
+        self._adopt(self.local,'local',('axes',*(f'weight{p}' for p in range(len(self.local.counts)))),fitted)
+
+    @torch.no_grad()
+    def install_cells(self,fitted):
+        """Adopt fitted corrections of single cells and the spread that they leave in each of them."""
+        if self.cells is None:
+            raise ValueError('This architecture has no cell corrections')
+        self._adopt(self.cells,'cell',('axes','weight'),fitted)
 
     def climate(self,calendar):
         if self.background.ndim==3:
@@ -202,8 +292,50 @@ class SphereForecast(nn.Module):
         state=physical(z*self.scale+self.climate(calendar))
         return reconcile_poles(state,self.longitude) if self.poles else state
 
-    def first_guess(self,x,dx):
-        """First guess of the next encoded state, and the part of it that the propagator adds.
+    def carried(self,old,now):
+        """Encoded change of the 78 upper-air fields if the extrapolated wind carries them on for 12 hours."""
+        current=transform(now)
+        src=self.trace(now,old).flatten(1,2)
+        advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
+        return (advected-current[:,5:])/self.scale[5:]
+
+    def _local_inputs(self,old,now,calendar,x,dx,guess):
+        def follow(forecast):
+            # Trajectories extrapolate from a pair of states. This earlier state makes
+            # them use the forecast wind on arrival and the mean of both winds halfway.
+            return self.carried(2*now-self.decode(forecast,calendar[:,2]),now)
+        return x,dx,guess,self.carried(old,now),follow
+
+    def passes(self,old,now,calendar):
+        """The passes of the local first guess for two physical states, for its fit."""
+        x=self.encode(now,calendar[:,1])
+        dx=x-self.encode(old,calendar[:,0])
+        return self.local.passes(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0]))
+
+    def first_guess(self,old,now,calendar):
+        """First guess of the next encoded state from two physical states."""
+        x=self.encode(now,calendar[:,1])
+        return self._guess(old,now,calendar,x,x-self.encode(old,calendar[:,0]))[0]
+
+    def _guess(self,old,now,calendar,x,dx):
+        """The first guess, what it adds to damped persistence, and the profiles carried by its wind."""
+        first,change=self.broad_guess(x,dx)
+        if self.local is None:
+            return first,change,None
+        better,carried=self.local(*self._local_inputs(old,now,calendar,x,dx,first))
+        if self.cells is not None:
+            better=better+self.cells(x,dx,better,calendar[:,1])
+        return better,change+(better-first),carried
+
+    def shared_guess(self,old,now,calendar):
+        """The first guess without the cell corrections, and the inputs of these, for their fit."""
+        x=self.encode(now,calendar[:,1])
+        dx=x-self.encode(old,calendar[:,0])
+        first=self.local(*self._local_inputs(old,now,calendar,x,dx,self.broad_guess(x,dx)[0]))[0]
+        return first,(x,dx,first,calendar[:,1])
+
+    def broad_guess(self,x,dx):
+        """The first guess without its local correction, and the part of it that the propagator adds.
 
         x is the encoded present state and dx its change over the last 12 hours.
         """
@@ -232,8 +364,9 @@ class SphereForecast(nn.Module):
         x=torch.cat((bottom,x,top),2)
         return layer(torch.cat((x[...,-1:],x,x[...,:1]),3)).permute(0,2,3,1)
 
-    def _stage(self,i,h,lead,season):
-        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None)
+    def _stage(self,i,h,lead,season,noise):
+        globe=(self.block_pool,self.block_distance) if self.arch['links'] else None
+        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe)
         if self.use_checkpoint and self.training and torch.is_grad_enabled():
             return checkpoint(self.stages[i],*args,use_reentrant=False)
         return self.stages[i](*args)
@@ -265,47 +398,53 @@ class SphereForecast(nn.Module):
         meta=torch.cat((self.static.expand(len(now),-1,-1,-1),
                         calendar[:,2,:,None,None].expand(-1,-1,*self.shape)),1)
         z=torch.cat((x.clamp(-6,6),dx.clamp(-5,5),meta),1)
-        h=self.lift(z.permute(0,2,3,1),lead)
-        first,change=self.first_guess(x,dx)
-        if change is not None:
-            h=h+self.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
-        if noise is not None:
-            h=h+self.stir(noise,lead)
-        # Annual and semiannual phase of the valid time, for the routers only.
-        season=calendar[:,2,1:5] if self.seasonal else None
-        h,loss_a=self._stage(0,h,lead,season)
-        waves=self.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
-        h=h+self.longwave(waves,lead)+.7*self.mix(self._stencil(self.spatial,h),lead)
-        entry,stated=h,None
-        # One pass must stay the same sequence of operations as before the loop existed:
-        # their order fixes the last bits of every earlier run.
-        for turn in range(self.loops):
-            if turn:
-                h=.5*(self.entry_norm(entry)+self.loop_norm(h))
-            h,loss=self._stage(1,h,lead,season)
-            loss_b=loss_b+loss if turn else loss
-            if self.named and turn==self.loops-1:
-                # The first guess already implies a value of every concept. The latent adds to it.
-                base=self.regional(first)
-                stated=base+self.concept_scale*self.concept(self.pool@self.survey(h).flatten(1,2),lead)
-                given=stated if guide is None else torch.where(known,guide.to(stated),stated)
-                told=((given-base)/self.concept_scale).clamp(-6,6)
-                h=h+(self.regions.flatten(0,1)@self.inform(told,lead)).view_as(h)
-            if not turn:
-                src=self.trace(now,old).flatten(1,2)
-                advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
-                delta=(advected-current[:,5:])/self.scale[5:]
-                moved=.32*self.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
-            h=h+moved
-            h,loss=self._stage(2,h,lead,season)
-            loss_c=loss_c+loss if turn else loss
-        if self.loops>1:
-            loss_b,loss_c=loss_b/self.loops,loss_c/self.loops
-        h=h+.6*self._stencil(self.spatial2,F.silu(h))
-        h,loss_d=self._stage(3,h,lead,season)
-        norm,expand,activation,readout=self.final
-        hidden=expand(norm(h),lead)
-        if noise is not None:
-            hidden=hidden+self.spark(noise,lead)
-        delta=readout(activation(hidden),lead).permute(0,3,1,2)
+        half=partial(torch.autocast,now.device.type,dtype=torch.bfloat16)
+        with half(enabled=self.half):
+            h=self.lift(z.permute(0,2,3,1),lead).float()
+            with half(enabled=False):
+                first,change,delta=self._guess(old,now,calendar,x,dx)
+            if change is not None:
+                h=h+self.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
+            if noise is not None:
+                h=h+self.stir(noise,lead)
+            # Annual and semiannual phase of the valid time, for the routers or the modulation only.
+            season=calendar[:,2,1:5] if self.seasonal else None
+            h,loss_a=self._stage(0,h,lead,season,noise)
+            with half(enabled=False):
+                waves=self.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
+            h=h+self.longwave(waves,lead)+.7*self.mix(self._stencil(self.spatial,h),lead)
+            entry,stated=h,None
+            # One pass must stay the same sequence of operations as before the loop existed:
+            # their order fixes the last bits of every earlier run.
+            for turn in range(self.loops):
+                if turn:
+                    h=.5*(self.entry_norm(entry)+self.loop_norm(h))
+                h,loss=self._stage(1,h,lead,season,noise)
+                loss_b=loss_b+loss if turn else loss
+                if self.named and turn==self.loops-1:
+                    # The first guess already implies a value of every concept. The latent adds to it.
+                    base=self.regional(first)
+                    stated=base+self.concept_scale*self.concept(self.pool@self.survey(h).flatten(1,2),lead)
+                    given=stated if guide is None else torch.where(known,guide.to(stated),stated)
+                    told=((given-base)/self.concept_scale).clamp(-6,6)
+                    h=h+(self.regions.flatten(0,1)@self.inform(told,lead)).view_as(h)
+                if not turn:
+                    if delta is None:
+                        src=self.trace(now,old).flatten(1,2)
+                        advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
+                        delta=(advected-current[:,5:])/self.scale[5:]
+                    moved=.32*self.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
+                h=h+moved
+                h,loss=self._stage(2,h,lead,season,noise)
+                loss_c=loss_c+loss if turn else loss
+            if self.loops>1:
+                loss_b,loss_c=loss_b/self.loops,loss_c/self.loops
+            h=h+.6*self._stencil(self.spatial2,F.silu(h))
+            h,loss_d=self._stage(3,h,lead,season,noise)
+            norm,expand,activation,readout=self.final
+            hidden=expand(norm(h),lead)
+            if noise is not None:
+                hidden=hidden+self.spark(noise,lead)
+            hidden=activation(hidden)
+        delta=readout(hidden.float(),lead).permute(0,3,1,2)
         return first+self.prior*delta,(loss_a+loss_b+loss_c+loss_d)*.25,stated

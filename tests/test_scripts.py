@@ -2,8 +2,11 @@
 import importlib.util
 from pathlib import Path
 
+import numpy as np
 import torch
 
+from aerofno.v3.data import C
+from aerofno.v3.evaluate import score
 from aerofno.v3.scores import crps, verify
 
 
@@ -38,3 +41,40 @@ def test_block_moments_match_the_scorecard_on_cells_and_tell_shared_from_indepen
     # Independent cells average out, so their spread shrinks as the blocks grow.
     cells = moments(x, truth, area, 1)[1]
     assert (moments(x, truth, area, 2)[1] < .5 * cells).all() and (moments(x, truth, area, 0)[1] < .2 * cells).all()
+
+
+def test_places_partition_the_globe_and_name_the_high_plateaus():
+    places = load('skill_by_place').places
+    lat, lon = (np.arange(32)+.5)*180/32-90, np.arange(64)*360/64
+    # An ocean planet with two continents of 300 m, one plateau of 4500 m in Tibet and one of 1200 m in Africa.
+    land, height = np.zeros((32, 64)), np.zeros((32, 64))
+    land[8:26, 2:26] = 1
+    land[:, 40:44] = .3
+    height[8:26, 2:26] = 300
+    def cell(y, x):
+        return abs(lat-y).argmin(), abs(lon-x).argmin()
+    height[cell(34, 88)] = 4500
+    height[cell(5, 30)] = 1200
+    masks = places(lat, lon, land, height)
+    assert masks['전 지구'].all()
+    assert [k for k, v in masks.items() if v[cell(34, 88)]] == ['전 지구', '티베트 고원'] and masks['티베트 고원'].sum() == 1
+    assert masks['그 밖의 높은 육지'].sum() == 1 and masks['그 밖의 높은 육지'][cell(5, 30)]
+    parts = np.stack([v for k, v in masks.items() if k != '전 지구'])
+    assert (parts.sum(0) == 1).all()
+
+
+def test_errors_by_place_agree_with_the_scorecard(tiny):
+    errors = load('skill_by_place').errors
+    net, data, cfg = tiny
+    net.eval()
+    settings = dict(cfg['forecast'], members=3, member_batch=3)
+    mse, fair, spread = errors(net, data, [1, 2], [12, 24], settings)
+    card = score(net, data, [1, 2], [12, 24], settings)
+    assert mse.shape == (2, C, *net.shape) and (spread >= 0).all()
+    # Channels that are not transformed differ from the scorecard by the unit alone.
+    upper = slice(5, 18)
+    unit = net.scale[upper, 0, 0]
+    total = (mse*net.area).sum((-2, -1))[:, upper]*unit.square()
+    torch.testing.assert_close(total, torch.as_tensor(card.mse.mean(0)[:, upper], dtype=total.dtype), rtol=1e-3, atol=1e-4)
+    total = (fair*net.area).sum((-2, -1))[:, upper]*unit
+    torch.testing.assert_close(total, torch.as_tensor(card.fair.mean(0)[:, upper], dtype=total.dtype), rtol=1e-3, atol=1e-4)

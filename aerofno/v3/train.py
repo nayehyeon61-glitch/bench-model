@@ -8,13 +8,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import checkpoint, concepts, propagator
+from . import cells, checkpoint, concepts, local, optim, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, channels, load_grid
 from .model import SphereForecast
 from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
-from .temporal import configure, knots_in_steps
+from .temporal import configure, extend, knots_in_steps
 
 
 def validate_config(cfg):
@@ -35,17 +35,23 @@ def validate_config(cfg):
     if (type(named) is not list or len(set(named)) != len(named)
             or not set(named) <= set(channels()[0]) or not 0 <= t['concept_teacher'] <= 1):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
-    for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes')):
+    for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
+                       (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
+                       (a, 'places')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
-    if type(a['seasonal_routing']) is not bool or type(a['sparse']) is not bool:
-        raise ValueError('seasonal_routing and sparse must be true or false')
+    if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], t['extend_knots'])):
+        raise ValueError('seasonal_routing, sparse and extend_knots must be true or false')
+    if a['trunk'] not in ('routed', 'dense') or a['precision'] not in ('float32', 'bf16'):
+        raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
     if type(a['loops']) is not int or not 1 <= a['loops'] <= 8:
         raise ValueError('loops must be an integer in 1..8')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
-                               'check_every','validation_members')] + [a['propagator_degree']]
+                             'local_frames','cell_frames','check_every','validation_members')]
+    counts += [a['propagator_degree'], a['local_passes'], a['cell_around']]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
+    counts += [v['members'] for v in t['curriculum'] if 'members' in v]
     counts += [a['noise_degree'], *t['pool_factors']]
     if any(type(v) is not int or v <= 0 for v in counts):
         raise ValueError('Counts must be positive integers')
@@ -58,8 +64,12 @@ def validate_config(cfg):
     if t['climatology'] not in ('harmonic', 'constant'):
         raise ValueError("training.climatology must be 'harmonic' or 'constant'")
     horizons = [v['steps'] for v in t['curriculum']]
-    if not horizons or horizons != sorted(set(horizons)) or horizons[-1] > f['steps']:
-        raise ValueError('Increase curriculum steps, at most up to the forecast horizon')
+    if not horizons or horizons != sorted(horizons) or horizons[-1] > f['steps']:
+        raise ValueError('Curriculum steps must not decrease or exceed the forecast horizon')
+    if t['curriculum'][-1].get('members') == 1:
+        raise ValueError('The last curriculum stage must train an ensemble')
+    if t['optimizer'] not in ('adamw', 'muon') or not 0 < t['muon_lr'] < math.inf:
+        raise ValueError("optimizer must be 'adamw' or 'muon' with a positive muon_lr")
     if f['steps'] > 30:
         raise ValueError('Invalid forecast settings')
     if any(str(h) not in {str(k*12) for k in range(1,31)} for h in t['lead_weights']):
@@ -92,7 +102,7 @@ def reshuffled(ids, rng):
         yield from rng.permutation(ids)
 
 
-def update(net, data, ids, steps, cfg, physics, params, opt, seed):
+def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None):
     """One optimizer step, sharpness-aware when training.sharpness is positive.
 
     The sharpness-aware step of Foret et al. (2021) evaluates the gradient at
@@ -108,7 +118,7 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed):
     def gradient():
         opt.zero_grad(set_to_none=True)
         rng = torch.Generator(device=device).manual_seed(seed)
-        return rollout(net, data, ids, steps, cfg, physics, generator=rng)[0]
+        return rollout(net, data, ids, steps, cfg, physics, members, rng)[0]
 
     terms = gradient()
     if t['sharpness']:
@@ -131,7 +141,7 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed):
 
 
 def _initialize(args, cfg, data, train_ids):
-    """The network and, when a propagator was fitted here, the report of that fit."""
+    """The network and the reports of the parts of its first guess that were fitted here."""
     arch, t = cfg['architecture'], cfg['training']
     if args.mode == 'lora' and not args.base:
         raise ValueError('LoRA-only training requires a V3 --base model')
@@ -142,7 +152,7 @@ def _initialize(args, cfg, data, train_ids):
         return propagator.fit(data, train_ids, stats, arch['propagator_degree'],
                               arch['propagator_modes'], t['propagator_frames'])
 
-    report = None
+    reports = {}
     parent = None
     if args.base:
         net, old = checkpoint.load(args.base)
@@ -156,22 +166,28 @@ def _initialize(args, cfg, data, train_ids):
         parent = dict(validation=source['validation_start'], stop=source['test_start'])
         if arch['propagator_modes']:
             # Atlas has no propagator. Fit one around its own normalization.
-            fitted, report = first_guess({k: getattr(net, k) for k in checkpoint.STATS})
+            fitted, reports['propagator'] = first_guess({k: getattr(net, k) for k in checkpoint.STATS})
             net.install(fitted)
     else:
         static, regions = load_grid(args.grid, data.lat, data.lon)
         stats = fit_stats(data, train_ids, t['normalization_frames'], t['climatology'] == 'harmonic')
         if arch['propagator_modes']:
-            fitted, report = first_guess(stats)
+            fitted, reports['propagator'] = first_guess(stats)
             stats.update(fitted)
         net = SphereForecast(arch, data.lat, data.lon, static, regions, stats)
+    if arch['local_components'] and not args.base:
+        fitted, reports['local'] = local.fit(net, data, train_ids, t['local_frames'])
+        net.install_local(fitted)
+    if arch['cell_components'] and not args.base:
+        fitted, reports['cells'] = cells.fit(net, data, train_ids, t['cell_frames'])
+        net.install_cells(fitted)
     if arch['concepts'] and not args.base:
         # A base model brings the spread of its concepts. Here the first guess is new.
         net.concept_scale.copy_(concepts.fit_scale(net, data, train_ids, t['normalization_frames']))
     for key in ('validation','stop'):
         if parent and np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
-    return net, report
+    return net, reports
 
 
 def prepare(device, tf32=False):
@@ -211,17 +227,17 @@ def run(args):
     cases = heldout[np.linspace(0, len(heldout)-1, min(len(heldout), t['validation_cases']), dtype=int)]
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-    net, first_guess = _initialize(args, cfg, data, initial)
+    net, fits = _initialize(args, cfg, data, initial)
     net = net.to(device)
     physics = Physics(LEVELS).to(device)
     params = configure(net, args.mode)
-    opt = torch.optim.AdamW(params, lr=t['lr'], weight_decay=t['weight_decay'])
+    opt = optim.build(net, params, t)
     decay = torch.optim.lr_scheduler.LambdaLR(opt, schedule(cfg))
     source = args.base or (args.atlas / 'weights.pt' if args.atlas else args.grid)
     meta = dict(config=cfg, mode=args.mode, source=str(source), sha256=checkpoint.digest(source),
                 shape=list(net.shape), trainable=sum(v.numel() for v in params),
                 total=sum(v.numel() for v in net.parameters()), surface_mask=data.surface is not None,
-                propagator=first_guess, device=str(device),
+                propagator=fits.get('propagator'), local=fits.get('local'), cells=fits.get('cells'), device=str(device),
                 accelerator=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
                 validation_inits=[str(data.time[i]) for i in cases])
     (out / 'run.json').write_text(json.dumps(meta, indent=2))
@@ -234,9 +250,11 @@ def run(args):
         for step in range(1, stage['updates']+1):
             net.train()
             ids = np.fromiter(order, np.int64, t['batch'])
-            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step)
+            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step, stage.get('members'))
             decay.step()
             global_step += 1
+            if step == stage['updates'] and t['extend_knots'] and not args.base:
+                extend(net, n)
             if step % t['check_every'] and step != stage['updates']:
                 continue
             record = dict(update=global_step, horizon_steps=n, seconds=round(time.monotonic() - began, 1),

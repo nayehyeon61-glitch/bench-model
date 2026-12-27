@@ -79,6 +79,10 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     gradients but keeps the predicted states unchanged. N=0 backpropagates
     through the entire rollout. The same generator state reproduces the noise.
 
+    With one member in training the network runs without noise and learns the
+    conditional median. A curriculum can start like that at half the cost of
+    two members (`members` of a stage) and learn the spread afterwards.
+
     A network with a concept layer is also scored on the concepts that it
     states, in units of the spread of each concept. With training.concept_teacher
     above zero, training replaces that share of the concepts by their true
@@ -91,8 +95,11 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     t, loss = cfg['training'], cfg['loss']
     m = t['members'] if members is None else members
     fair = t['fairness'] if m > 1 else 0.
-    if m < 1 or (training and m < 2):
-        raise ValueError('Training needs at least two members')
+    if m < 1:
+        raise ValueError('Expected at least one member')
+    # A single member in training is a deterministic forecast: it gets no noise, and its CRPS
+    # is the mean absolute error.
+    silent = training and m == 1
     device, area = net.area.device, net.area
     ids = np.atleast_1d(ids)
     if not 1 <= steps <= 30 or (ids+steps >= len(archive.time)).any():
@@ -122,7 +129,8 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
             # The members of one issue time are told the same true values.
             known = torch.rand(truth.shape, generator=generator, device=device) < teach
             told = (truth.repeat_interleave(m, 0), known.repeat_interleave(m, 0))
-        sample, balance, stated = net(old, now, calendar, k, stream.next(), *told)
+        noise = None if silent else stream.next()
+        sample, balance, stated = net(old, now, calendar, k, noise, *told)
         pred = net.decode(sample, calendar[:, 2])
         grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
         score = ensemble_score(grouped, encoded, area, channel, fair).mean()

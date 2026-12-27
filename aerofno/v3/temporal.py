@@ -45,6 +45,16 @@ class TimeLinear(nn.Linear):
         a,b=self.knots[j-1:j+1]
         return torch.lerp(self.B[j-1],self.B[j],(lead-a)/(b-a))
 
+    @torch.no_grad()
+    def extend(self,steps):
+        """Give every knot beyond a rollout of `steps` the value of the last knot that it trained.
+
+        Without this a network that was trained on short rollouts meets knots
+        at their initial zero when it forecasts further ahead.
+        """
+        last=bisect_left(self.knots,steps)
+        self.B[last+1:]=self.B[last]
+
     def _merged(self,lead):
         weight=self.weight+self.factor*(self.right(lead)@self.A)
         return weight if self.mask is None else weight*self.mask
@@ -61,11 +71,19 @@ class TimeLinear(nn.Linear):
 
 # Branches that an imported Atlas backbone lacks, besides the experts.
 ADDED=('stir.','spark.','hint.','survey.','concept.','inform.','entry_norm.','loop_norm.')
+IN_STAGES=('.moe.','.moe_gain','.wide.','.modulation.','.few.','.near.','.links.')
 
 
 def is_adapter(name):
     """Low-rank matrices and the noise memory, which an adapter file carries."""
     return name.rsplit('.',1)[-1] in ('A','B') or name.startswith('memory.')
+
+
+def extend(model,steps):
+    """Let all layers carry what rollouts of `steps` taught them to the later forecast steps."""
+    for layer in model.modules():
+        if isinstance(layer,TimeLinear):
+            layer.extend(steps)
 
 
 def configure(model,mode):
@@ -81,7 +99,7 @@ def configure(model,mode):
         raise ValueError(mode)
     for name,p in model.named_parameters():
         low=is_adapter(name)
-        branch='.moe.' in name or name.endswith('.moe_gain') or name.startswith(ADDED)
+        branch=any(part in name for part in IN_STAGES) or name.startswith(ADDED)
         train=(mode=='joint' or (mode=='lora' and low) or
                (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
         p.requires_grad_(train)

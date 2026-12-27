@@ -39,8 +39,9 @@ def fit_scale(net, archive, ids, count):
     for start in range(0, len(ids), batch):
         part = ids[start:start + batch]
         frames, phases, _ = archive.batch(part, 1)
-        before, now, after = (net.encode(frames[:, j].to(device), phases[:, j].to(device)) for j in range(3))
-        departure = net.regional(after - net.first_guess(now, now - before)[0])
+        frames, phases = frames.to(device), phases.to(device)
+        after = net.encode(frames[:, 2], phases[:, 2])
+        departure = net.regional(after - net.first_guess(frames[:, 0], frames[:, 1], phases))
         total += departure.double().square().sum(0)
     rms = (total / len(ids)).sqrt().float()
     return torch.where(rms > 0, rms, torch.ones_like(rms))
@@ -74,9 +75,8 @@ def accuracy(net, data, issues, members, seed=0):
     for issue in issues:
         frames, phases, _ = data.batch([int(issue)], 1)
         frames, phases = frames.to(device), phases.to(device)
-        before, now, after = (net.encode(frames[:, j], phases[:, j]) for j in range(3))
-        truth = net.regional(after)[0]
-        guess = net.regional(net.first_guess(now, now - before)[0])
+        truth = net.regional(net.encode(frames[:, 2], phases[:, 2]))[0]
+        guess = net.regional(net.first_guess(frames[:, 0], frames[:, 1], phases))
         old, present = (frames[:, j].expand(members, -1, -1, -1) for j in (0, 1))
         sample, _, stated = net(old, present, phases.expand(members, -1, -1), 1,
                                 Stream(net, members, 1, generator).next())

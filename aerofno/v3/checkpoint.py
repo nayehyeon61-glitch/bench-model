@@ -8,12 +8,14 @@ import torch
 
 from .data import _geometry
 from .model import SphereForecast
-from .temporal import ADDED, is_adapter
+from .temporal import ADDED, IN_STAGES, is_adapter
 
 FORMAT = 'quarterfno-v3.2'
 STATS = ('background', 'scale', 'rho')
 # Architecture keys that later versions added, with the value that leaves the feature out.
-LATER = dict(concepts=[], sparse=False, loops=1)
+LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='float32', local_kernel=0,
+             local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
+             places=0)
 
 
 def digest(path):
@@ -100,7 +102,7 @@ def from_atlas(root, arch, lat, lon):
     for name, param in net.named_parameters():
         if name.endswith('.moe_gain'):
             param.zero_()
-        elif not is_adapter(name) and '.moe.' not in name and not name.startswith(ADDED):
+        elif not (is_adapter(name) or name.startswith(ADDED) or any(part in name for part in IN_STAGES)):
             if name not in s:
                 raise ValueError(f'Atlas parameter mismatch at {name}')
             value = s[name]

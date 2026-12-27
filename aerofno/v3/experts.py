@@ -1,4 +1,4 @@
-"""Two-level sparse dispatch for a field of grid-cell tokens."""
+"""Feed-forward layers of the stages: sparse regional experts, or one wide layer with regional modulation."""
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -155,3 +155,64 @@ class HierarchicalMoE(nn.Module):
         # separate load target on each geographical strip.
         aux = _balance(parent_total[None]) + _balance(child_total)
         return torch.cat(outputs).reshape_as(x), aux
+
+
+class WideLayer(nn.Module):
+    """One feed-forward layer that every token uses in full."""
+
+    def __init__(self, width, hidden, linear_factory):
+        super().__init__()
+        self.up = linear_factory(width, hidden)
+        self.down = linear_factory(hidden, width)
+
+    def forward(self, x, lead):
+        return self.down(F.silu(self.up(x, lead)), lead)
+
+
+class Modulation(nn.Module):
+    """Scale and shift of a normalized latent field by region, season and noise.
+
+    It gives a dense layer what routing gives sparse experts: a shift moves
+    hidden units past their threshold, so different units serve different
+    regions and seasons, but no token has to be gathered and scattered. Every
+    region has a constant, an annual and a semiannual part, and the annual
+    part times sin(latitude) separates the hemispheres. This is the feature-wise
+    modulation of Perez et al. (2018) in the place of the affine map of a layer
+    normalization. The noise fields enter the same way in every stage, as in
+    FGN (Alet et al., 2025). All of it starts at zero.
+    """
+
+    def __init__(self, width, noises, seasonal, linear_factory):
+        super().__init__()
+        self.phases = 5 if seasonal else 1
+        # Regions times phases, and the two annual phases times sin(latitude).
+        self.weight = nn.Parameter(torch.zeros(12 * self.phases + 2 * (self.phases > 1), 2 * width))
+        self.noise = linear_factory(noises, 2 * width)
+        nn.init.zeros_(self.noise.weight)
+        self.place = None
+
+    def locate(self, cells, rank):
+        """Add a learned scale and shift for every single cell, of the given rank."""
+        self.place = nn.Parameter(torch.randn(cells, rank))
+        self.place_weight = nn.Parameter(torch.zeros(rank, self.weight.shape[1]))
+
+    def forward(self, x, regions, lead, season, tilt, noise):
+        """x and the result are [B,H,W,D], regions [H,W,12], season [B,4], tilt [H,W], noise [B,H,W,K]."""
+        b, h, w, d = x.shape
+        n = 12 * self.phases
+        table = self.weight[:n].view(12, self.phases, 2 * d)
+        if season is None:
+            place = table[None, :, 0].expand(b, -1, -1)
+        else:
+            phase = torch.cat((season.new_ones(b, 1), season), 1)
+            place = torch.einsum("bk,rkd->brd", phase, table)
+        both = regions.flatten(0, 1) @ place
+        if season is not None:
+            both = both + tilt.reshape(-1, 1) * (season[:, :2] @ self.weight[n:])[:, None]
+        if self.place is not None:
+            both = both + self.place @ self.place_weight
+        both = both.view(b, h, w, 2 * d)
+        if noise is not None:
+            both = both + self.noise(noise, lead)
+        scale, shift = both.chunk(2, -1)
+        return x * (1 + scale) + shift

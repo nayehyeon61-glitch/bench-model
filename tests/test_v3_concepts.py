@@ -110,7 +110,7 @@ def test_statement_adds_to_the_first_guess_and_an_intervention_reaches_the_forec
     with torch.no_grad():
         sample, _, own = twin.eval()(old, now, calendar, 1, noise)
         x, before = twin.encode(now, calendar[:, 1]), twin.encode(old, calendar[:, 0])
-        base = twin.regional(twin.first_guess(x, x - before)[0])
+        base = twin.regional(twin.broad_guess(x, x - before)[0])
         # The later stages are told the departure from the first guess in units of its spread.
         torch.testing.assert_close(seen[0], (own - base) / twin.concept_scale, rtol=1e-4, atol=1e-5)
         guide = own + 2 * twin.concept_scale
@@ -162,7 +162,7 @@ def test_concept_term_scores_the_own_statement_and_teaching_tells_true_values(st
     twin.zero_grad()
     rollout(twin, data, [1], 1, cfg, physics, generator=torch.Generator().manual_seed(4))
     x, before = encoded(twin, data, 1), encoded(twin, data, 0)
-    base = twin.regional(twin.first_guess(x, x - before)[0])
+    base = twin.regional(twin.broad_guess(x, x - before)[0])
     # Every member is told the truth, so the later stages hear the same from all of them.
     torch.testing.assert_close(heard[0], ((truth - base) / twin.concept_scale).clamp(-6, 6).expand(m, -1, -1),
                                rtol=1e-4, atol=1e-5)
@@ -198,7 +198,7 @@ def test_scale_is_the_spread_around_the_first_guess_and_round_trips(stated, tmp_
     total = torch.zeros(12, 3, dtype=torch.float64)
     for i in ids:
         before, now, after = (encoded(twin, data, j) for j in (i - 1, i, i + 1))
-        total += twin.regional(after - twin.first_guess(now, now - before)[0])[0].double().square()
+        total += twin.regional(after - twin.broad_guess(now, now - before)[0])[0].double().square()
     expected = (total / len(ids)).sqrt().float()
     moving = expected > 0
     # Only the wind departs from the first guess, and only in the two regions of this grid.
@@ -247,7 +247,7 @@ def test_accuracy_scores_the_first_guess_the_statement_and_the_output(stated):
     assert silent['stated']['spread'] == pytest.approx(0, abs=1e-6)
     truth = twin.regional(encoded(twin, data, 2))[0]
     x, before = encoded(twin, data, 1), encoded(twin, data, 0)
-    departure = (twin.regional(twin.first_guess(x, x - before)[0])[0] - truth) / twin.concept_scale
+    departure = (twin.regional(twin.broad_guess(x, x - before)[0])[0] - truth) / twin.concept_scale
     alone = concepts.accuracy(twin, data, [1], 3)
     assert alone['first_guess']['error'] == pytest.approx(float(departure.square().mean().sqrt()), rel=1e-5)
     assert alone['first_guess']['crps'] == pytest.approx(float(departure.abs().mean()), rel=1e-5)
@@ -312,7 +312,7 @@ def test_told_true_concepts_change_the_trajectories_only_where_the_layer_listens
     assert len(heard) == 4
     truth = twin.regional(encoded(twin, data, 2))
     x, before = encoded(twin, data, 1), encoded(twin, data, 0)
-    base = twin.regional(twin.first_guess(x, x - before)[0])
+    base = twin.regional(twin.broad_guess(x, x - before)[0])
     torch.testing.assert_close(heard[1], ((truth - base) / twin.concept_scale).clamp(-6, 6).expand(2, -1, -1),
                                rtol=1e-4, atol=1e-5)
     none = concepts.oracle(twin, data, 1, 2, 0., 'random')
