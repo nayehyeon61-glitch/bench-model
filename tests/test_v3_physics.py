@@ -1,4 +1,4 @@
-"""Analytic checks for the supervised pressure-column penalties."""
+"""Analytic checks for the scored pressure-column diagnostics."""
 import pytest
 import torch
 
@@ -18,23 +18,25 @@ def fields():
     return state, area
 
 
-def test_open_column_matches_changes_without_penalizing_reference_sources():
+def one(state):
+    """A single-member ensemble [B,1,83,H,W]."""
+    return state[:, None]
+
+
+def test_exact_forecast_scores_zero_whatever_the_reference_state():
     ref, area = fields()
-    previous = ref.clone()
-    previous[:, 1] -= 500
-    previous[:, 5:18] += 1
-    previous[:, 18:31] *= 0.5
-    losses = Physics(LEVELS)(previous, ref, ref, area)
+    losses = Physics(LEVELS)(one(ref), ref, area)
     assert set(losses) == {"mass", "water", "energy", "hydrostatic"}
     assert all(value.item() == 0 for value in losses.values())
 
 
-def test_pressure_area_integrated_before_squaring_each_member():
+def test_pressure_is_area_integrated_before_scoring_each_case():
     ref, area = fields()
     pred = ref.clone()
     pred[0, 1, 1] += 150
     pred[1, 1, 1] -= 150
-    assert Physics(LEVELS)(ref, pred, ref, area)["mass"].item() == pytest.approx(1)
+    # Two thirds of the area moves by 150 Pa, so each global mean moves by 100 Pa.
+    assert Physics(LEVELS)(one(pred), ref, area)["mass"].item() == pytest.approx(1)
 
 
 def test_water_rain_units_and_sign():
@@ -43,9 +45,9 @@ def test_water_rain_units_and_sign():
     pred[:, 18:31] += 1e-4
     water = (1000 - 50) * 100 / 9.80665 * 1e-4
     fn = Physics(LEVELS)
-    assert fn(ref, pred, ref, area)["water"].item() == pytest.approx((water / 10)**2)
+    assert fn(one(pred), ref, area)["water"].item() == pytest.approx(water / 10)
     pred[:, 4] -= water / 1000
-    assert fn(ref, pred, ref, area)["water"].item() < 1e-20
+    assert fn(one(pred), ref, area)["water"].item() < 1e-10
 
 
 def test_constant_virtual_temperature_increment_hypsometric_thickness():
@@ -53,10 +55,10 @@ def test_constant_virtual_temperature_increment_hypsometric_thickness():
     pred = ref.clone()
     pred[:, 5:18] += 1
     fn = Physics(LEVELS)
-    assert fn(ref, pred, ref, area)["hydrostatic"].item() > 0
+    assert fn(one(pred), ref, area)["hydrostatic"].item() > 0
     p = ref.new_tensor(LEVELS)
     pred[:, 57:70] += (287.05 * (1 + 0.608 * 0.002) * (1000 / p).log())[:, None, None]
-    assert fn(ref, pred, ref, area)["hydrostatic"].item() < 1e-20
+    assert fn(one(pred), ref, area)["hydrostatic"].item() < 1e-10
 
 
 def test_surface_mask_excludes_every_layer_touching_a_buried_level():
@@ -67,19 +69,43 @@ def test_surface_mask_excludes_every_layer_touching_a_buried_level():
     pred[:, 43] += 6
     fn = Physics(LEVELS)
     ps = ref.new_full((2, 1, 2, 3), 98_000)
-    assert all(v.item() == 0 for v in fn(ref, pred, ref, area, ps).values())
-    assert fn(ref, pred, ref, area)["energy"].item() > 0
+    assert all(v.item() == 0 for v in fn(one(pred), ref, area, ps).values())
+    assert fn(one(pred), ref, area)["energy"].item() > 0
     with pytest.raises(ValueError):
-        fn(ref, pred, ref, area, ps / 100)
+        fn(one(pred), ref, area, ps / 100)
+
+
+def test_spread_is_not_penalized_when_the_truth_is_one_of_the_draws():
+    ref, area = fields()
+    torch.manual_seed(3)
+    fn = Physics(LEVELS)
+    # Members and truth share one distribution of column water. The fair score
+    # of such an ensemble equals that of any other exchangeable draw, while
+    # a collapsed ensemble at the wrong value scores worse.
+    shift = torch.randn(400, 9, dtype=torch.float64) * 1e-4
+    states = ref[:1].expand(400, -1, -1, -1).clone()
+    truth = states.clone()
+    truth[:, 18:31] += shift[:, :1, None, None]
+    members = states[:, None].expand(-1, 8, -1, -1, -1).clone()
+    members[:, :, 18:31] += shift[:, 1:, None, None, None]
+    calibrated = fn(members, truth, area)["water"]
+    collapsed = fn(members.mean(1, keepdim=True).expand_as(members), truth, area)["water"]
+    scale = (1000 - 50) * 100 / 9.80665 * 1e-4 / 10
+    # E|X-Y| - E|X-X'|/2 for unit normals is 1/sqrt(pi), and E|Y - mean| is about sqrt(2/pi).
+    assert calibrated.item() == pytest.approx(scale / torch.pi ** .5, rel=.1)
+    assert collapsed.item() > 1.25 * calibrated.item()
 
 
 def test_finite_prediction_gradient_and_detached_labels():
     ref, area = fields()
-    pred = ref.clone()
-    pred[:, 31:44] = 5
+    pred = ref[:, None].repeat(1, 2, 1, 1, 1)
+    pred[:, :, 31:44] = 5
+    pred[:, 1, 5:18] += 1
     pred.requires_grad_()
     ref.requires_grad_()
-    losses = Physics(LEVELS)(ref, pred, ref, area)
+    losses = Physics(LEVELS)(pred, ref, area)
     sum(losses.values()).backward()
-    assert pred.grad.isfinite().all() and pred.grad[:, 31:44].abs().sum() > 0
+    assert pred.grad.isfinite().all() and pred.grad[:, :, 31:44].abs().sum() > 0
     assert ref.grad is None
+    with pytest.raises(ValueError):
+        Physics(LEVELS)(pred[:, 0], ref, area)

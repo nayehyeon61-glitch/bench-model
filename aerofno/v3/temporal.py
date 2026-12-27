@@ -41,8 +41,8 @@ class TimeLinear(nn.Linear):
         return torch.lerp(self.B[j-1],self.B[j],(lead-a)/(b-a))
 
     def forward(self,x,lead):
-        base=F.linear(x,self.weight,self.bias)
-        return base+self.factor*F.linear(F.linear(x,self.A),self.right(lead))
+        # Merge the small update first. One product per token is cheaper than three.
+        return F.linear(x,self.weight+self.factor*(self.right(lead)@self.A),self.bias)
 
     @torch.no_grad()
     def weight_at(self,lead):
@@ -51,16 +51,23 @@ class TimeLinear(nn.Linear):
 
 
 def is_adapter(name):
-    return name.rsplit('.',1)[-1] in ('A','B')
+    """Low-rank matrices and the noise memory, which an adapter file carries."""
+    return name.rsplit('.',1)[-1] in ('A','B') or name.startswith('memory.')
 
 
 def configure(model,mode):
-    """backbone learns the new MoE before optional low-rank-only adaptation."""
+    """backbone learns the new MoE before optional low-rank-only adaptation.
+
+    The lora mode also learns the noise memory, so that the spread of an
+    adapted model can be recalibrated without touching the base weights.
+    transfer learns every branch that an imported Atlas backbone lacks:
+    the experts and the two projections of the noise.
+    """
     if mode not in {'backbone','joint','lora','transfer'}:
         raise ValueError(mode)
     for name,p in model.named_parameters():
         low=is_adapter(name)
-        branch='.moe.' in name or name.endswith('.moe_gain')
+        branch='.moe.' in name or name.endswith('.moe_gain') or name.startswith(('stir.','spark.'))
         train=(mode=='joint' or (mode=='lora' and low) or
                (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
         p.requires_grad_(train)

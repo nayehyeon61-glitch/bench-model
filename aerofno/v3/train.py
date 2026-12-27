@@ -11,8 +11,7 @@ from . import checkpoint
 from .codec import fit_stats
 from .data import Archive, LEVELS, load_grid
 from .model import SphereForecast
-from .noise import calibrate
-from .objective import lead_weights, rollout, validate
+from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
 from .temporal import configure, knots_in_steps
 
@@ -23,29 +22,86 @@ def validate_config(cfg):
     start, valid, stop = (np.datetime64(dates[k]) for k in ('start', 'validation', 'stop'))
     if not start < valid < stop:
         raise ValueError('Expected start < validation < stop')
-    if set(cfg['loss']) != {'mse','balance','mass','water','energy','hydrostatic'}:
+    if set(cfg['loss']) != {'pooled','balance','mass','water','energy','hydrostatic'}:
         raise ValueError('Incomplete or unrecognized loss configuration')
     if any(not 0 <= v < math.inf for v in cfg['loss'].values()):
         raise ValueError('Expected finite nonnegative loss weights')
     if not (0 < t['lr'] < math.inf and 0 <= t['weight_decay'] < math.inf
-            and 0 < t['grad_clip'] < math.inf and 0 < t['noise_shrinkage'] <= 1):
-        raise ValueError('Invalid optimizer or noise settings')
-    if type(t['detach_every']) is not int or t['detach_every'] < 0:
-        raise ValueError('detach_every must be a nonnegative integer')
+            and 0 < t['grad_clip'] < math.inf and 0 <= t['lr_floor'] <= 1
+            and 0 <= t['fairness'] <= 1 and 0 <= t['sharpness'] < math.inf):
+        raise ValueError('Invalid optimizer, fairness or sharpness settings')
+    for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs')):
+        if type(group[key]) is not int or group[key] < 0:
+            raise ValueError(f'{key} must be a nonnegative integer')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames',
-                               'noise_frames','check_every')]
+                               'check_every','validation_members')]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
+    counts += [a['noise_degree'], *t['pool_factors']]
     if any(type(v) is not int or v <= 0 for v in counts):
         raise ValueError('Counts must be positive integers')
+    if type(t['members']) is not int or t['members'] < 2 or t['validation_members'] < 2:
+        raise ValueError('The ensemble score needs at least two members')
+    if any(v < 2 for v in t['pool_factors']) or len(set(t['pool_factors'])) != len(t['pool_factors']):
+        raise ValueError('pool_factors must be distinct block sizes above one')
+    if not a['noise_lengths_km'] or any(not 0 <= v < math.inf for v in a['noise_lengths_km']):
+        raise ValueError('Expected nonnegative noise correlation lengths in km')
     horizons = [v['steps'] for v in t['curriculum']]
-    if not horizons or horizons != sorted(set(horizons)) or horizons[-1] != f['steps']:
-        raise ValueError('Increase curriculum steps up to the forecast horizon')
-    if f['steps'] > 30 or not 0 <= f['spatial_filter'] <= 1:
+    if not horizons or horizons != sorted(set(horizons)) or horizons[-1] > f['steps']:
+        raise ValueError('Increase curriculum steps, at most up to the forecast horizon')
+    if f['steps'] > 30:
         raise ValueError('Invalid forecast settings')
     if any(str(h) not in {str(k*12) for k in range(1,31)} for h in t['lead_weights']):
         raise ValueError('Lead weight keys must be multiples of 12 in hours')
     lead_weights(cfg, f['steps'])
+    channel_weights(cfg)
+
+
+def schedule(cfg):
+    """Linear warm-up, then a cosine decay to lr_floor over all updates."""
+    t = cfg['training']
+    total = sum(stage['updates'] for stage in t['curriculum'])
+
+    def factor(update):
+        if update < t['warmup']:
+            return (update + 1) / t['warmup']
+        progress = (update - t['warmup']) / max(1, total - t['warmup'])
+        return t['lr_floor'] + (1 - t['lr_floor']) * .5 * (1 + math.cos(math.pi * min(progress, 1.)))
+    return factor
+
+
+def update(net, data, ids, steps, cfg, physics, params, opt, seed):
+    """One optimizer step, sharpness-aware when training.sharpness is positive.
+
+    The sharpness-aware step of Foret et al. (2021) evaluates the gradient at
+    the weights moved by `sharpness` along the normalized gradient. Both
+    evaluations use the same cases and the same noise.
+    """
+    t = cfg['training']
+    device = net.area.device
+
+    def gradient():
+        opt.zero_grad(set_to_none=True)
+        rng = torch.Generator(device=device).manual_seed(seed)
+        return rollout(net, data, ids, steps, cfg, physics, generator=rng)[0]
+
+    terms = gradient()
+    if t['sharpness']:
+        moved = [p for p in params if p.grad is not None]
+        norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(p.grad) for p in moved]))
+        if not torch.isfinite(norm):
+            raise FloatingPointError('Nonfinite gradient before the sharpness step')
+        with torch.no_grad():
+            shifts = [p.grad * (t['sharpness'] / norm.clamp_min(1e-12)) for p in moved]
+            for p, shift in zip(moved, shifts):
+                p.add_(shift)
+        gradient()
+        with torch.no_grad():
+            for p, shift in zip(moved, shifts):
+                p.sub_(shift)
+    torch.nn.utils.clip_grad_norm_(params, t['grad_clip'], error_if_nonfinite=True)
+    opt.step()
+    return terms
 
 
 def _initialize(args, cfg, data, train_ids):
@@ -71,7 +127,6 @@ def _initialize(args, cfg, data, train_ids):
     for key in ('validation','stop'):
         if np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
-    net.noise_ready.fill_(False)
     return net
 
 
@@ -82,7 +137,7 @@ def run(args):
     torch.manual_seed(t['seed'])
     rng = np.random.default_rng(t['seed'])
     data = Archive(args.data)
-    horizon = cfg['forecast']['steps']
+    horizon, final = cfg['forecast']['steps'], t['curriculum'][-1]['steps']
     windows = {s['steps']: data.starts(p['start'], p['validation'], s['steps'])
                for s in t['curriculum']}
     initial = data.starts(p['start'], p['validation'], 1)
@@ -96,6 +151,7 @@ def run(args):
     physics = Physics(LEVELS).to(args.device)
     params = configure(net, args.mode)
     opt = torch.optim.AdamW(params, lr=t['lr'], weight_decay=t['weight_decay'])
+    decay = torch.optim.lr_scheduler.LambdaLR(opt, schedule(cfg))
     source = args.base or (args.atlas / 'weights.pt' if args.atlas else args.grid)
     meta = dict(config=cfg, mode=args.mode, source=str(source), sha256=checkpoint.digest(source),
                 shape=list(net.shape), trainable=sum(v.numel() for v in params),
@@ -107,26 +163,24 @@ def run(args):
     global_step = 0
     for stage in t['curriculum']:
         n = stage['steps']
-        for update in range(1, stage['updates']+1):
+        for step in range(1, stage['updates']+1):
             net.train()
-            opt.zero_grad(set_to_none=True)
             ids = rng.choice(windows[n], size=t['batch'])
-            terms, _ = rollout(net, data, ids, n, cfg, physics)
-            torch.nn.utils.clip_grad_norm_(params, t['grad_clip'], error_if_nonfinite=True)
-            opt.step()
+            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step)
+            decay.step()
             global_step += 1
-            if update % t['check_every'] and update != stage['updates']:
+            if step % t['check_every'] and step != stage['updates']:
                 continue
             record = dict(update=global_step, horizon_steps=n,
                           batch={k: float(v) for k, v in terms.items()})
-            # Never compare a one-step validation score against a longer rollout.
-            if n == horizon:
+            # Select on the full forecast horizon, once training has reached its longest rollout.
+            if n == final:
                 score, curve = validate(net, data, cases, horizon, cfg)
                 record.update(validation_crps=score, crps_per_step=curve)
                 if score < best:
                     best, selected = score, record
                     checkpoint.save(out / 'selected.pt', net, cfg, record)
-            if update == stage['updates']:
+            if step == stage['updates']:
                 checkpoint.save(out / 'latest.pt', net, cfg, record)
             with (out / 'history.jsonl').open('a') as log:
                 log.write(json.dumps(record, allow_nan=False) + '\n')
@@ -134,11 +188,9 @@ def run(args):
 
     if selected is None:
         raise RuntimeError('No finite full-horizon checkpoint')
-    # Reuse allocated parameters. Statistics and geometry stay fixed during training.
+    # The ensemble is produced by the network itself, so the selected weights are final.
     state = torch.load(out / 'selected.pt', map_location='cpu', weights_only=True)['state']
     net.load_state_dict(state, strict=True)
-    del state, opt, params
-    calibrate(net, data, initial, t['noise_frames'], t['noise_shrinkage'])
     checkpoint.save(out / 'model.pt', net, cfg, selected)
     if args.mode == 'lora':
         checkpoint.save(out / 'lora.pt', net, cfg, selected, base_hash=meta['sha256'])

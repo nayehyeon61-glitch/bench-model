@@ -1,4 +1,4 @@
-"""Stream calibrated trajectories and physical-unit ensemble summaries to disk."""
+"""Stream ensemble trajectories and physical-unit ensemble summaries to disk."""
 import argparse
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import torch
 
 from . import checkpoint
 from .data import Archive, C, DT, LEVELS, channels, clock, validate_coords
-from .noise import innovation
+from .noise import Stream
 
 
 def history(path, init=None):
@@ -37,8 +37,8 @@ def history(path, init=None):
 @torch.no_grad()
 def trajectories(net, pair, issue, settings):
     """Yield (zero-based member offset, one-based step, CPU physical forecasts)."""
-    if net.training or not bool(net.noise_ready):
-        raise ValueError('Use a calibrated V3 model.pt in evaluation mode')
+    if net.training:
+        raise ValueError('Use a V3 model.pt in evaluation mode')
     if pair.shape != (2, C, *net.shape) or pair.dtype != torch.float32:
         raise ValueError('Expected float32 [2,83,H,W] history')
     device = net.area.device
@@ -58,18 +58,18 @@ def trajectories(net, pair, issue, settings):
     first, second = pair.to(device).unbind(0)
     for offset in range(0, members, batch):
         n = min(batch, members-offset)
-        generators = [generator(i) for i in range(offset, offset+n)]
+        # One generator per member, so a member does not depend on the batch size.
+        stream = Stream(net, [generator(i) for i in range(offset, offset+n)], steps)
         old = first.expand(n, -1, -1, -1)
         now = second.expand(n, -1, -1, -1)
         for k in range(1, steps+1):
             calendar = phase[k-1:k+2].expand(n, -1, -1)
-            mu, sd, _ = net(old, now, calendar, k)
-            noise = innovation(net, generators, settings['spatial_filter'])
-            pred = net.decode(mu + sd*noise, calendar[:, 2])
+            sample, _ = net(old, now, calendar, k, stream.next())
+            pred = net.decode(sample, calendar[:, 2])
             if not torch.isfinite(pred).all():
                 raise FloatingPointError(f'Nonfinite ensemble state at {12*k} h')
             old, now = now, pred
-            del mu, sd, noise
+            del sample
             yield offset, k, now.cpu().clone() if device.type == 'cpu' else now.cpu()
 
 
@@ -110,8 +110,6 @@ def run(args):
             f[key] = value
     if not 1 <= f['steps'] <= cfg['forecast']['steps'] or min(f['member_batch'], f['members']) < 1:
         raise ValueError('Invalid member count or horizon beyond training configuration')
-    if not net.noise_ready:
-        raise ValueError('Use model.pt with calibrated noise')
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
     size = C * len(lat) * len(lon) * 4 * f['steps'] * (2 + f['members']*int(args.keep_members))

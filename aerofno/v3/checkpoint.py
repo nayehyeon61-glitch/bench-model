@@ -10,7 +10,7 @@ from .data import _geometry
 from .model import SphereForecast
 from .temporal import is_adapter
 
-FORMAT = 'quarterfno-v3.1'
+FORMAT = 'quarterfno-v3.2'
 STATS = ('background', 'scale', 'rho')
 
 
@@ -29,11 +29,11 @@ def same_grid(net, lat, lon):
 
 
 def save(path, net, config, record, base_hash=None):
-    """Atomic replacement inside a run. A delta includes its noise calibration."""
+    """Atomic replacement inside a run. A delta includes the noise memory."""
     state = net.state_dict()
     kind = 'full'
     if base_hash is not None:
-        state = {k: v for k, v in state.items() if is_adapter(k) or k.startswith('noise_')}
+        state = {k: v for k, v in state.items() if is_adapter(k)}
         kind = 'adapter'
     payload = dict(format=FORMAT, kind=kind, config=config, selection=record,
                    state=state, base_sha256=base_hash)
@@ -57,7 +57,7 @@ def load(path, adapter=None):
         patch = _read(adapter, 'adapter')
         if patch['base_sha256'] != digest(path):
             raise ValueError('Adapter belongs to a different base file')
-        keys = {k for k in s if is_adapter(k) or k.startswith('noise_')}
+        keys = {k for k in s if is_adapter(k)}
         if keys != set(patch['state']) or cfg['architecture'] != patch['config']['architecture']:
             raise ValueError('Incompatible adapter keys or architecture')
         s.update(patch['state'])
@@ -72,7 +72,12 @@ def load(path, adapter=None):
 
 @torch.no_grad()
 def from_atlas(root, arch, lat, lon):
-    """Import the original 5.625-degree Atlas backbone, with new branches gated off."""
+    """Import the original 5.625-degree Atlas backbone, with new branches gated off.
+
+    Atlas has no noise input and reads out a mean and a spread. The mean
+    rows of its readout initialize the sample readout. The noise projections
+    and the noise memory keep their fresh initial values.
+    """
     root = Path(root)
     lock = json.loads((root / 'lock.json').read_text())
     if digest(root / 'weights.pt') != lock['hashes']['weights.pt']:
@@ -87,11 +92,17 @@ def from_atlas(root, arch, lat, lon):
     _geometry(s['static'].numpy(), regions.numpy(), lat, lon)
     stats = dict(background=s['beta'], rho=s['rho'], scale=s['scale'])
     net = SphereForecast(arch, lat, lon, s['static'], regions, stats)
+    fresh = ('stir.', 'spark.')
     for name, param in net.named_parameters():
         if name.endswith('.moe_gain'):
             param.zero_()
-        elif not is_adapter(name) and '.moe.' not in name:
-            if name not in s or param.shape != s[name].shape:
+        elif not is_adapter(name) and '.moe.' not in name and not name.startswith(fresh):
+            if name not in s:
                 raise ValueError(f'Atlas parameter mismatch at {name}')
-            param.copy_(s[name])
+            value = s[name]
+            if name.startswith('final.3.') and len(value) == 2*len(param):
+                value = value[:len(param)]
+            if param.shape != value.shape:
+                raise ValueError(f'Atlas parameter mismatch at {name}')
+            param.copy_(value)
     return net

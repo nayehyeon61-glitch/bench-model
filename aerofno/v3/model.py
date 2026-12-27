@@ -12,6 +12,7 @@ from ..quarter import RingKernel, algebraic, symmetric
 from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, _axes
 from .experts import HierarchicalMoE
+from .noise import Memory, SphereNoise
 from .temporal import TimeLinear
 
 
@@ -47,10 +48,12 @@ class Stage(nn.Module):
 
 
 class SphereForecast(nn.Module):
-    """One transition from two physical states, conditioned on the absolute lead.
+    """One stochastic transition from two physical states, conditioned on the lead.
 
-    The two output fields describe a normal distribution in encoded coordinates.
-    No future analysis, ground mask or forecast from a comparator is an input.
+    Each call returns one sample of the next state in encoded coordinates. The
+    sample is a deterministic function of the two states and of the noise
+    fields, so different noise gives different ensemble members. No future
+    analysis, ground mask or forecast from a comparator is an input.
     """
     def __init__(self,cfg,lat,lon,static,regions,stats):
         super().__init__()
@@ -82,10 +85,20 @@ class SphereForecast(nn.Module):
                 or not self.rho.isfinite().all() or (self.scale<=0).any() or (self.rho.abs()>=1).any()):
             raise ValueError('Invalid normalization statistics')
         self.register_buffer('prior',(1-self.rho.square()).sqrt(),persistent=False)
-        self.register_buffer('noise_factor',torch.eye(C))
-        self.register_buffer('noise_ready',torch.tensor(False))
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
+        self.field=SphereNoise(lat,w,cfg['noise_degree'],cfg['noise_lengths_km'])
+        # Zero mode pairs means independent noise at every forecast step.
+        self.memory=Memory(self.field.count,cfg['noise_pairs']) if cfg['noise_pairs'] else None
+        noisy=partial(TimeLinear,rank=min(cfg['rank'],self.field.count),alpha=cfg['alpha'],
+                      knot_hours=cfg['knot_hours'],bias=False)
+        # The noise reaches the trunk, where the operators can shape it, and the
+        # readout, where it can set the spread directly.
+        self.stir=noisy(self.field.count,d)
+        self.spark=noisy(self.field.count,2*d)
+        for layer in (self.stir,self.spark):
+            # Members must differ from the first update on, yet start close together.
+            nn.init.normal_(layer.weight,std=.05)
         self.lift=linear(2*C+14,d)
         self.stages=nn.ModuleList(Stage(i,cfg,linear) for i in range(4))
         self.sphere=SphericalOperator(self.harm,lat,w,cfg['degree'])
@@ -95,7 +108,7 @@ class SphereForecast(nn.Module):
         self.trace=Trajectory(lat,w,LEVELS)
         self.paths=linear(78,d,bias=False)
         self.spatial2=nn.Conv2d(d,d,3,groups=4)
-        self.final=nn.ModuleList([nn.LayerNorm(d),linear(d,2*d),nn.SiLU(),linear(2*d,2*C)])
+        self.final=nn.ModuleList([nn.LayerNorm(d),linear(d,2*d),nn.SiLU(),linear(2*d,C)])
         nn.init.normal_(self.final[-1].weight,std=.01)
         nn.init.zeros_(self.final[-1].bias)
 
@@ -127,10 +140,19 @@ class SphereForecast(nn.Module):
             return checkpoint(self.stages[i],*args,use_reentrant=False)
         return self.stages[i](*args)
 
-    def forward(self,old,now,calendar,lead):
+    def forward(self,old,now,calendar,lead,noise=None):
+        """Return the encoded sample [B,83,H,W] and the expert balance loss.
+
+        noise is [B,K,H,W] from aerofno.v3.noise.Stream. Without it the
+        transition is deterministic, which is only meant for inspection.
+        """
         if (old.shape!=now.shape or now.ndim!=4 or now.shape[1:]!=(C,*self.shape)
                 or calendar.shape!=(len(now),3,8)):
             raise ValueError('Expected two [B,83,H,W] states and [B,3,8] calendar')
+        if noise is not None:
+            if noise.shape!=(len(now),self.field.count,*self.shape):
+                raise ValueError('Expected one [K,H,W] noise stack per state')
+            noise=noise.permute(0,2,3,1)
         current=transform(now)
         x=(current-self.climate(calendar[:,1]))/self.scale
         dx=x-self.encode(old,calendar[:,0])
@@ -138,6 +160,8 @@ class SphereForecast(nn.Module):
                         calendar[:,2,:,None,None].expand(-1,-1,*self.shape)),1)
         z=torch.cat((x.clamp(-6,6),dx.clamp(-5,5),meta),1)
         h=self.lift(z.permute(0,2,3,1),lead)
+        if noise is not None:
+            h=h+self.stir(noise,lead)
         h,loss_a=self._stage(0,h,lead)
         waves=self.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
         h=h+self.longwave(waves,lead)+.7*self.mix(self._stencil(self.spatial,h),lead)
@@ -150,8 +174,8 @@ class SphereForecast(nn.Module):
         h=h+.6*self._stencil(self.spatial2,F.silu(h))
         h,loss_d=self._stage(3,h,lead)
         norm,expand,activation,readout=self.final
-        raw=readout(activation(expand(norm(h),lead)),lead)
-        delta,spread=raw.permute(0,3,1,2).chunk(2,1)
-        mu=self.rho*x+self.prior*delta
-        sd=self.prior*(.06+F.softplus(spread))
-        return mu,sd,(loss_a+loss_b+loss_c+loss_d)*.25
+        hidden=expand(norm(h),lead)
+        if noise is not None:
+            hidden=hidden+self.spark(noise,lead)
+        delta=readout(activation(hidden),lead).permute(0,3,1,2)
+        return self.rho*x+self.prior*delta,(loss_a+loss_b+loss_c+loss_d)*.25

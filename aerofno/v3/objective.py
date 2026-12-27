@@ -1,17 +1,13 @@
-"""Free-running conditional-center rollout and its area-weighted training loss."""
+"""Free-running ensemble rollout and its area-weighted training loss."""
 import math
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
-from .data import DT, clock
-
-
-def gaussian_crps(mu, sd, y):
-    """Elementwise proper score in transformed, normalized coordinates."""
-    z = (mu-y) / sd
-    return sd * (z*torch.erf(z/math.sqrt(2)) + math.sqrt(2/math.pi) *
-                 torch.exp(-.5*z.square()) - 1/math.sqrt(math.pi))
+from .data import C, DT, LEVELS, clock
+from .noise import Stream
+from .scores import crps
 
 
 def lead_weights(cfg, steps):
@@ -21,6 +17,43 @@ def lead_weights(cfg, steps):
     if not all(math.isfinite(w) and w > 0 for w in raw) or not math.isfinite(total):
         raise ValueError('Lead weights must be positive and finite')
     return [w / total for w in raw]
+
+
+def channel_weights(cfg):
+    """Loss weight of each of the 83 channels, summing to one.
+
+    `graphcast` is the weighting that GenCast takes from Lam et al. (2023):
+    pressure levels in proportion to their pressure, 2 m temperature at one
+    and the other surface fields at one tenth. `uniform` weights all alike.
+    """
+    kind = cfg['loss_channels']
+    if kind == 'uniform':
+        w = torch.ones(C, dtype=torch.float64)
+    elif kind == 'graphcast':
+        level = torch.tensor(LEVELS, dtype=torch.float64)
+        w = torch.cat((torch.tensor([1., .1, .1, .1, .1], dtype=torch.float64), (level / level.mean()).repeat(6)))
+    else:
+        raise ValueError("loss_channels must be 'graphcast' or 'uniform'")
+    return (w / w.sum()).float()
+
+
+def pool(x, area, factor):
+    """Area-weighted mean over factor x factor blocks, and the area of each block."""
+    kind = dict(kernel_size=factor, ceil_mode=True, count_include_pad=False)
+    weight = area.expand(1, 1, *x.shape[-2:])
+    lead = x.shape[:-2]
+    mean = F.avg_pool2d((x * weight).flatten(0, -3)[None], **kind)[0] / F.avg_pool2d(weight, **kind)[0]
+    return mean.unflatten(0, lead), F.avg_pool2d(weight, divisor_override=1, **kind)
+
+
+def ensemble_score(members, truth, area, weights, fair, factor=1):
+    """Weighted CRPS of members [M,B,C,H,W] against truth [B,C,H,W], one value per batch entry."""
+    if factor > 1:
+        members, block = pool(members, area, factor)
+        truth, _ = pool(truth, area, factor)
+        area = block
+    point = crps(members, truth, fair)
+    return ((point * area).sum((-2, -1)) * weights).sum(-1)
 
 
 def _target(archive, ids, device, masking):
@@ -37,47 +70,55 @@ def _target(archive, ids, device, masking):
     return torch.from_numpy(x).to(device), ps
 
 
-def _mean(x, area):
-    return (x*area).sum((-2, -1)).mean()
-
-
-def rollout(net, archive, ids, steps, cfg, physics=None):
+def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None):
     """One batch. In training mode accumulate gradients, never step the optimizer.
 
-    Exactly two analyses initialize the state. Future data only enter the score.
-    Detaching both histories every N steps truncates gradients but keeps the
-    predicted states unchanged. N=0 backpropagates through the entire rollout.
+    Exactly two analyses initialize every member. Each member then follows its
+    own noise and its own previous output, as it does at inference. Future
+    data only enter the score. Detaching both histories every N steps truncates
+    gradients but keeps the predicted states unchanged. N=0 backpropagates
+    through the entire rollout. The same generator state reproduces the noise.
     """
     training = net.training
     if training and (physics is None or not torch.is_grad_enabled()):
         raise ValueError('Training requires Physics and gradients enabled')
+    t, loss = cfg['training'], cfg['loss']
+    m = t['members'] if members is None else members
+    fair = t['fairness'] if m > 1 else 0.
+    if m < 1 or (training and m < 2):
+        raise ValueError('Training needs at least two members')
     device, area = net.area.device, net.area
     ids = np.atleast_1d(ids)
     if not 1 <= steps <= 30 or (ids+steps >= len(archive.time)).any():
         raise ValueError('Missing rollout targets or invalid horizon')
     pair, _, _ = archive.batch(ids, 0)
-    old, now = pair.to(device).unbind(1)
+    # Members of one issue time are adjacent: [B*M,83,H,W].
+    old, now = pair.to(device).repeat_interleave(m, 0).unbind(1)
     times = archive.time[ids, None] + np.arange(-1, steps+1)*DT
-    phases = clock(times.ravel()).reshape(len(ids), steps+2, 8).to(device)
+    phases = clock(times.ravel()).reshape(len(ids), steps+2, 8).to(device).repeat_interleave(m, 0)
+    stream = Stream(net, len(ids)*m, steps, generator)
+    channel = channel_weights(cfg).to(device) / net.prior.flatten()
     weights = lead_weights(cfg, steps)
-    window = cfg['training']['detach_every'] or steps
+    window = t['detach_every'] or steps
     scores = []
     subtotal = 0.
     totals = {}
     for k, weight in enumerate(weights, 1):
         calendar = phases[:, k-1:k+2]
-        mu, sd, balance = net(old, now, calendar, k)
-        pred = net.decode(mu, calendar[:, 2])
+        sample, balance = net(old, now, calendar, k, stream.next())
+        pred = net.decode(sample, calendar[:, 2])
         y, ps = _target(archive, ids+k, device, training)
-        encoded = net.encode(y, calendar[:, 2])
-        crps = _mean(gaussian_crps(mu, sd, encoded), area)
-        scores.append(crps.detach())
-        terms = {'crps': crps}
+        encoded = net.encode(y, calendar[::m, 2])
+        grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
+        score = ensemble_score(grouped, encoded, area, channel, fair).mean()
+        scores.append(score.detach())
+        terms = {'crps': score}
         if training:
-            terms.update(mse=_mean((mu-encoded).square(), area), balance=balance)
-            terms.update(physics(now, pred, y, area, ps))
+            coarse = [ensemble_score(grouped, encoded, area, channel, fair, f).mean() for f in t['pool_factors']]
+            terms.update(pooled=torch.stack(coarse).mean() if coarse else score.new_zeros(()), balance=balance)
+            terms.update(physics(pred.unflatten(0, (len(ids), m)), y, area, ps, fair))
             subtotal = subtotal + weight*sum(
-                v if name == 'crps' else cfg['loss'][name]*v for name, v in terms.items())
+                v if name == 'crps' else loss[name]*v for name, v in terms.items())
         for name, v in terms.items():
             totals[name] = totals.get(name, 0.) + weight*v.detach()
         old, now = now, pred
@@ -92,9 +133,15 @@ def rollout(net, archive, ids, steps, cfg, physics=None):
 
 @torch.no_grad()
 def validate(net, archive, cases, steps, cfg):
-    """Fixed, held-out starts. Selection never uses test data or stochastic members."""
+    """Fixed, held-out starts and fixed noise. Selection never uses test data."""
     net.eval()
-    per_lead = torch.stack([rollout(net, archive, [i], steps, cfg)[1] for i in cases]).mean(0)
+    t = cfg['training']
+    device = net.area.device
+    curves = []
+    for j, i in enumerate(cases):
+        rng = torch.Generator(device=device).manual_seed(t['seed'] + j)
+        curves.append(rollout(net, archive, [i], steps, cfg, members=t['validation_members'], generator=rng)[1])
+    per_lead = torch.stack(curves).mean(0)
     if not per_lead.isfinite().all():
         raise FloatingPointError('Nonfinite validation CRPS')
     score = per_lead @ per_lead.new_tensor(lead_weights(cfg, steps))

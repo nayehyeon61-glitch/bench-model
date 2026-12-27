@@ -1,27 +1,32 @@
-"""Supervised pressure-coordinate constraints for the QuarterFNO 83-field state."""
+"""Pressure-column diagnostics of the QuarterFNO 83-field state, scored as an ensemble."""
 import torch
 from torch import nn
 
+from .scores import crps
+
 
 class Physics(nn.Module):
-    """Physical consistency of 12-hour changes on an open pressure column.
+    """Proper scores of four derived quantities on an open pressure column.
 
-    Inputs are physical [B,83,H,W] fields in Atlas order. Areas [1,1,H,W]
-    sum to one over the globe. Output losses are dimensionless batch means.
+    Members are physical [B,M,83,H,W] fields in Atlas order and the target is
+    [B,83,H,W]. Areas [1,1,H,W] sum to one over the globe. Each output is the
+    ensemble CRPS of a dimensionless diagnostic, averaged over the batch.
+    With one member it is the absolute error of that diagnostic.
 
-    * mass is a global mean sea-level-pressure tendency proxy, scaled by
-      100 Pa. The 83-field state has no prognostic surface pressure, so it
-      cannot provide a dry-air mass budget.
-    * water compares column vapour change plus trailing precipitation
-      (10 kg/m² scale), energy compares the change in integrated moist
-      static plus horizontal kinetic energy (10 MJ/m² scale).
-    * hydrostatic compares layer geopotential thickness against the virtual
-      temperature hypsometric estimate, correcting for the target's own
-      pressure-grid quadrature residual (100 m²/s² scale).
+    * mass is the global mean sea-level pressure, scaled by 100 Pa. The
+      83-field state has no prognostic surface pressure, so this is a proxy
+      and not a dry-air mass budget.
+    * water is column vapour plus trailing precipitation (10 kg/m² scale).
+      energy is the column integral of moist static plus horizontal kinetic
+      energy (10 MJ/m² scale).
+    * hydrostatic is the residual between layer geopotential thickness and the
+      virtual temperature hypsometric estimate (100 m²/s² scale).
 
-    Changes are matched to analyses rather than forced to zero. Radiation,
-    evaporation and lateral fluxes are absent. Both changes start at the
-    same previous state, so that term cancels in the profile differences.
+    A squared penalty on these quantities would reward members for collapsing
+    onto their mean. The CRPS keeps the constraint without that bias: it is
+    smallest when the diagnostics of the members are distributed like those
+    of the analysis. Radiation, evaporation and lateral fluxes are absent, so
+    the diagnostics are matched to the analysis rather than forced to balance.
     Optional valid-time surface_pressure [B,1,H,W] in Pa is a label-only
     layer mask. Use complete layers above ground when supplied. Otherwise
     integrate the given levels, which may include extrapolated data over
@@ -36,24 +41,45 @@ class Physics(nn.Module):
             raise ValueError("Expected 13 strictly increasing positive pressure levels in hPa")
         self.register_buffer("levels_hpa", p.view(1, 13, 1, 1), persistent=False)
 
-    def forward(self, previous, prediction, target, area, surface_pressure=None):
-        if (prediction.ndim != 4 or prediction.size(1) != 83
-                or previous.shape != prediction.shape or target.shape != prediction.shape):
-            raise ValueError("All states must have the same [B,83,H,W] shape")
-        b, _, h, w = prediction.shape
+    def diagnose(self, state, layer, area):
+        """Return mass [N], water and energy [N,1,H,W] and hydrostatic [N,12,H,W]."""
+        lower, upper = self.levels_hpa[:, 1:].to(state) * 100, self.levels_hpa[:, :-1].to(state) * 100
+
+        def adjacent(x):
+            return 0.5 * (x[:, :-1] + x[:, 1:])
+
+        def integral(x):
+            return (adjacent(x) * layer).sum(dim=1, keepdim=True)
+
+        t, q, u, v, z = (state[:, start:start + 13] for start in (5, 18, 31, 44, 57))
+        mass = (state[:, 1:2] * area).sum((1, 2, 3)) / 100
+        water = (integral(q) + 1000 * state[:, 4:5]) / 10
+        energy = integral(1004.0 * t + 2.5e6 * q + z + 0.5 * (u.square() + v.square())) / 1e7
+        # Tv = T (1 + 0.608 q), q in kg/kg. Atlas z is geopotential, not height.
+        virtual = t * (1 + 0.608 * q)
+        thickness = z[:, :-1] - z[:, 1:]
+        hydrostatic = (thickness - 287.05 * adjacent(virtual) * torch.log(lower / upper)) / 100
+        return dict(mass=mass, water=water, energy=energy, hydrostatic=hydrostatic)
+
+    def forward(self, prediction, target, area, surface_pressure=None, fair=1.):
+        if (prediction.ndim != 5 or prediction.size(2) != 83
+                or target.shape != (prediction.size(0), *prediction.shape[2:])):
+            raise ValueError("Expected members [B,M,83,H,W] and a target [B,83,H,W]")
+        b, m, _, h, w = prediction.shape
         if area.shape != (1, 1, h, w):
             raise ValueError("Expected normalized global cell areas [1,1,H,W]")
         if not all(x.is_floating_point() and x.device == prediction.device
-                   for x in (prediction, previous, target, area)):
+                   for x in (prediction, target, area)):
             raise ValueError("Expected floating point states and areas on the same device")
 
         # Keep pressure and the column sums out of half precision.
         dtype = torch.float64 if prediction.dtype == torch.float64 else torch.float32
         p = self.levels_hpa.to(device=prediction.device, dtype=dtype) * 100
         area = area.detach().to(dtype)
-        target = target.detach()
+        target = target.detach().to(dtype)
+        prediction = prediction.to(dtype)
         lower, upper = p[:, 1:], p[:, :-1]
-        layer = (lower - upper) / 9.80665  # kg/m²
+        layer = ((lower - upper) / 9.80665).expand(b, -1, h, w)  # kg/m²
         if surface_pressure is not None:
             if surface_pressure.shape != (b, 1, h, w):
                 raise ValueError("Expected surface_pressure [B,1,H,W] in Pa")
@@ -62,43 +88,18 @@ class Physics(nn.Module):
                 raise ValueError("Surface pressure must be finite and supplied in Pa")
             layer = layer * (lower <= ps)
 
-        def adjacent(x):
-            return 0.5 * (x[:, :-1] + x[:, 1:])
-
-        def integral(x):
-            return (adjacent(x) * layer).sum(dim=1, keepdim=True)
-
-        def weighted_mse(error, weight):
-            denominator = weight.sum((1, 2, 3)).clamp_min(1e-12)
-            return ((weight * error.square()).sum((1, 2, 3)) / denominator).mean()
-
-        # Form a separate spatial integral per sample before squaring.
-        p0 = previous[:, 1:2].detach().to(dtype)
-        forecast_dp = prediction[:, 1:2].to(dtype) - p0
-        observed_dp = target[:, 1:2].to(dtype) - p0
-        mass = (((forecast_dp - observed_dp) * area).sum((1, 2, 3)) / 100).square().mean()
-
-        def difference(start):
-            block = slice(start, start + 13)
-            return prediction[:, block].to(dtype) - target[:, block].to(dtype)
-
-        dt, dq, dz = difference(5), difference(18), difference(57)
-        rain = prediction[:, 4:5].to(dtype) - target[:, 4:5].to(dtype)
+        truth = self.diagnose(target, layer, area)
+        members = self.diagnose(prediction.flatten(0, 1), layer.repeat_interleave(m, 0), area)
         columns = area * (layer.sum(1, keepdim=True) > 0)
-        water = weighted_mse((integral(dq) + 1000 * rain) / 10, columns)
-
-        de = 1004.0 * dt + 2.5e6 * dq + dz
-        for start in (31, 44):
-            block = slice(start, start + 13)
-            wind = prediction[:, block].to(dtype)
-            truth = target[:, block].to(dtype)
-            de = de + 0.5 * (wind - truth) * (wind + truth)
-        energy = weighted_mse(integral(de) / 1e7, columns)
-
-        # Tv = T (1 + 0.608 q), q in kg/kg. Atlas z is geopotential, not height.
-        dtv = dt * (1 + 0.608 * target[:, 18:31].to(dtype))
-        dtv = dtv + 0.608 * prediction[:, 5:18].to(dtype) * dq
-        thickness = dz[:, :-1] - dz[:, 1:]
-        residual = thickness - 287.05 * adjacent(dtv) * torch.log(lower / upper)
-        hydrostatic = weighted_mse(residual / 100, area * layer)
-        return dict(mass=mass, water=water, energy=energy, hydrostatic=hydrostatic)
+        weights = dict(mass=None, water=columns, energy=columns, hydrostatic=area * layer)
+        fair = fair if m > 1 else 0.
+        out = {}
+        for name, weight in weights.items():
+            # crps expects the member axis first.
+            score = crps(members[name].unflatten(0, (b, m)).transpose(0, 1), truth[name], fair)
+            if weight is None:
+                out[name] = score.mean()
+                continue
+            denominator = weight.sum((1, 2, 3)).clamp_min(1e-12)
+            out[name] = ((weight * score).sum((1, 2, 3)) / denominator).mean()
+        return out
