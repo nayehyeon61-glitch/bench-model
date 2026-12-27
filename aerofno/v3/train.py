@@ -172,6 +172,8 @@ def prepare(device, tf32=False):
     memory is not affected.
     """
     device = torch.device(device)
+    if device.type == 'mps':
+        raise RuntimeError('MPS has no float64, which the coordinates and the noise memory use. Use cpu or cuda')
     if device.type == 'cuda':
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA was requested but this PyTorch build or machine has none')

@@ -61,6 +61,8 @@ class SphereForecast(nn.Module):
     first guess is the damped persistence rho * x, replaced by a fitted linear
     propagator inside the span of its modes when propagator_modes is positive.
     `prior` is the spread that the first guess leaves per variable.
+    `innovation` is the spread of damped persistence. The objective is
+    measured in that unit, so it does not change with the first guess.
     """
     def __init__(self,cfg,lat,lon,static,regions,stats):
         super().__init__()
@@ -92,6 +94,7 @@ class SphereForecast(nn.Module):
                 or not self.rho.isfinite().all() or (self.scale<=0).any() or (self.rho.abs()>=1).any()):
             raise ValueError('Invalid normalization statistics')
         self.register_buffer('prior',(1-self.rho.square()).sqrt())
+        self.register_buffer('innovation',(1-self.rho.square()).sqrt(),persistent=False)
         self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
                              .expand(h,w).contiguous(),persistent=False)
         self.seasonal=cfg['seasonal_routing']

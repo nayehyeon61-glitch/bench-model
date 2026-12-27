@@ -388,6 +388,18 @@ def test_first_guess_is_damped_persistence_until_a_propagator_is_installed(tiny,
         delta = (plain - net.rho * x) / net.prior
         torch.testing.assert_close(moved, first + twin.prior * delta, rtol=1e-4, atol=1e-5)
     assert (first - twin.rho * x).abs().max() > 1e-3
+    # The objective measures the members, not how they are parameterized. Twice the
+    # spread with half the readout gives the same members, so it must give the same score.
+    import copy
+    other = copy.deepcopy(twin)
+    with torch.no_grad():
+        other.prior.mul_(2)
+        for value in (other.final[-1].weight, other.final[-1].bias, other.final[-1].B):
+            value.mul_(.5)
+        torch.testing.assert_close(other(old, now, calendar, 1, noise)[0], moved, rtol=0, atol=0)
+    assert validate(other, data, [1, 2], 2, cfg)[0] == validate(twin, data, [1, 2], 2, cfg)[0]
+    torch.testing.assert_close(twin.innovation, (1 - twin.rho.square()).sqrt())
+    assert 'innovation' not in twin.state_dict() and 'prior' in twin.state_dict()
     # The trunk reads the first guess through its own projection, once that has weights.
     with torch.no_grad():
         twin.hint.weight.normal_(std=.2, generator=rng)
@@ -497,3 +509,5 @@ def test_training_validation_and_forecast_run_on_each_device(tiny, device):
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match='CUDA'):
             prepare('cuda')
+    with pytest.raises(RuntimeError, match='float64'):
+        prepare('mps')

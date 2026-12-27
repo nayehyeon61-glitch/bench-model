@@ -97,7 +97,9 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     times = archive.time[ids, None] + np.arange(-1, steps+1)*DT
     phases = clock(times.ravel()).reshape(len(ids), steps+2, 8).to(device).repeat_interleave(m, 0)
     stream = Stream(net, len(ids)*m, steps, generator)
-    channel = channel_weights(cfg).to(device) / net.prior.flatten()
+    # Scores are in units of the spread of damped persistence, not of net.prior, so that
+    # runs with different first guesses optimize and report the same quantity.
+    channel = channel_weights(cfg).to(device) / net.innovation.flatten()
     weights = lead_weights(cfg, steps)
     window = t['detach_every'] or steps
     scores = []
