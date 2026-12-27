@@ -46,6 +46,8 @@ def validate_config(cfg):
         raise ValueError('pool_factors must be distinct block sizes above one')
     if not a['noise_lengths_km'] or any(not 0 <= v < math.inf for v in a['noise_lengths_km']):
         raise ValueError('Expected nonnegative noise correlation lengths in km')
+    if t['climatology'] not in ('harmonic', 'constant'):
+        raise ValueError("training.climatology must be 'harmonic' or 'constant'")
     horizons = [v['steps'] for v in t['curriculum']]
     if not horizons or horizons != sorted(set(horizons)) or horizons[-1] > f['steps']:
         raise ValueError('Increase curriculum steps, at most up to the forecast horizon')
@@ -122,7 +124,8 @@ def _initialize(args, cfg, data, train_ids):
         parent = dict(validation=source['validation_start'], stop=source['test_start'])
     else:
         static, regions = load_grid(args.grid, data.lat, data.lon)
-        stats = fit_stats(data, train_ids, cfg['training']['normalization_frames'])
+        stats = fit_stats(data, train_ids, cfg['training']['normalization_frames'],
+                          cfg['training']['climatology'] == 'harmonic')
         return SphereForecast(arch, data.lat, data.lon, static, regions, stats)
     for key in ('validation','stop'):
         if np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):

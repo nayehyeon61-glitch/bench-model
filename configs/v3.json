@@ -12,7 +12,7 @@
     "lr": 0.0005, "lr_floor": 0.1, "warmup": 100, "weight_decay": 0.005,
     "grad_clip": 1.0, "sharpness": 0.0, "detach_every": 2,
     "validation_cases": 8, "validation_members": 4,
-    "normalization_frames": 256, "pool_factors": [2, 4],
+    "normalization_frames": 1024, "climatology": "harmonic", "pool_factors": [2, 4],
     "curriculum": [
       {"steps": 1, "updates": 1200}, {"steps": 2, "updates": 800},
       {"steps": 4, "updates": 600}, {"steps": 6, "updates": 400},

@@ -84,3 +84,50 @@ def test_quarter_aggregation_covers_seam_and_preserves_spherical_land_integral(t
     assert torch.equal(loaded, torch.tensor(static)) and torch.equal(routing, torch.tensor(regions))
     with pytest.raises(ValueError):
         load_grid(path, y, x)
+
+
+def test_harmonic_climatology_recovers_cycles_scale_and_lag(tmp_path):
+    from aerofno.v3.codec import fit_stats, transform
+
+    rng = np.random.default_rng(4)
+    info = coords()
+    n = 1461  # Two years of 00/12 UTC analyses.
+    info["time"] = np.datetime64("2018-01-01T00", "h") + np.arange(n) * np.timedelta64(12, "h")
+    np.savez(tmp_path / "coords.npz", **info)
+    terms = clock(info["time"]).double().numpy()
+    beta = rng.normal(size=(8, 83, 4, 8)) * .3
+    beta[0] += 8.  # Keeps the square-root channels positive.
+    scale = rng.uniform(.2, .6, size=(83, 1, 1))
+    rho = rng.uniform(.3, .95, size=(83, 1, 1))
+    noise = np.empty((n, 83, 4, 8))
+    noise[0] = rng.normal(size=(83, 4, 8))
+    for t in range(1, n):
+        noise[t] = rho * noise[t-1] + np.sqrt(1 - rho**2) * rng.normal(size=(83, 4, 8))
+    encoded = np.einsum("tf,fchw->tchw", terms, beta) + scale * noise
+    state = encoded.copy()
+    for block in (slice(4, 5), slice(18, 31)):
+        state[:, block] = encoded[:, block] ** 2 / 1000
+    np.save(tmp_path / "state.npy", state.astype(np.float32))
+    archive = Archive(tmp_path)
+    ids = archive.starts("2018-01-01", "2020-01-01", 1)
+
+    stats = fit_stats(archive, ids, 700, harmonic=True)
+    assert stats["background"].shape == (8, 83 * 4 * 8)
+    assert stats["scale"].shape == stats["rho"].shape == (83, 1, 1)
+    error = stats["background"].double().reshape(8, 83, 4, 8).numpy() - beta
+    # Errors are sampling noise: largest for the most persistent channels.
+    relative = error / scale
+    assert np.sqrt(np.mean(relative ** 2)) < .12 and np.abs(relative).max() < 1.
+    assert np.sqrt(np.mean(relative[:, rho[:, 0, 0] < .6] ** 2)) < .07
+    np.testing.assert_allclose(stats["scale"].numpy(), scale, rtol=.1)
+    np.testing.assert_allclose(stats["rho"].numpy(), rho, atol=.05)
+    # The fitted background removes the cycles from the anomalies of a frame outside the sample.
+    x = transform(torch.from_numpy(state[1000:1001]).float())
+    anomaly = (x - (clock(info["time"][1000:1001]) @ stats["background"]).reshape(1, 83, 4, 8)) / stats["scale"]
+    assert anomaly.abs().mean() < 1.1 and abs(anomaly.mean().item()) < .15
+
+    flat = fit_stats(archive, ids, 700)
+    assert flat["background"].shape == (83, 1, 1)
+    assert (flat["scale"] > stats["scale"]).all()
+    with pytest.raises(ValueError, match="full year"):
+        fit_stats(archive, ids[:20], 20, harmonic=True)

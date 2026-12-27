@@ -309,3 +309,27 @@ def test_zero_mode_pairs_gives_independent_noise_at_every_step(tiny):
     with pytest.raises(ValueError):
         validate_config(dict(cfg, architecture=dict(arch, noise_pairs=-1)))
 
+
+def test_harmonic_background_follows_the_calendar_and_round_trips(tiny):
+    net, data, cfg = tiny
+    h, w = net.shape
+    beta = torch.zeros(8, C, h, w)
+    beta[0] = net.background
+    beta[5, 0] = 2.  # 2 m temperature is 4 K higher at 00 UTC than at 12 UTC.
+    stats = dict(background=beta.flatten(1), scale=net.scale, rho=net.rho)
+    seasonal = SphereForecast(cfg['architecture'], net.latitude.numpy(), net.longitude.numpy(),
+                              net.static, net.regions, stats)
+    states, phase, _ = data.batch([1, 2], 1)
+    midnight, noon = seasonal.climate(phase[:1, 0]), seasonal.climate(phase[:1, 1])
+    assert phase[0, 0, 5] == 1 and phase[0, 1, 5] == -1
+    torch.testing.assert_close((midnight-noon)[0, 0], torch.full((h, w), 4.))
+    assert not (midnight-noon)[0, 1:].any()
+    # The first case is valid at 12 UTC and the second at 00 UTC.
+    encoded = seasonal.encode(states[:, 1], phase[:, 1])
+    torch.testing.assert_close(encoded[:, 0], torch.tensor([2., -2.]).view(2, 1, 1).expand(2, h, w))
+    torch.testing.assert_close(seasonal.decode(encoded, phase[:, 1]), states[:, 1], rtol=1e-5, atol=1e-5)
+    terms, _ = rollout(seasonal.train(), data, [1, 2], 2, cfg, Physics(LEVELS))
+    assert all(v.isfinite() for v in terms.values())
+    with pytest.raises(ValueError):
+        SphereForecast(cfg['architecture'], net.latitude.numpy(), net.longitude.numpy(),
+                       net.static, net.regions, dict(stats, background=beta.flatten(1)[:4]))

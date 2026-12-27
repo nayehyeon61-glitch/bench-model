@@ -1,7 +1,7 @@
 """Differentiable state transformations and train-only normalization."""
 import numpy as np
 import torch
-from .data import C
+from .data import C,clock
 
 
 def area_weights(lat,width):
@@ -66,21 +66,54 @@ def reconcile_poles(x, longitude, *, single_draw=False):
     return torch.cat((rings[:, :, :1], x[:, :, 1:-1], rings[:, :, 1:]), 2)
 
 
-@torch.no_grad()
-def fit_stats(archive,ids,count):
-    """Constant per-channel background for new grids, from training pairs only."""
-    ids=ids[np.linspace(0,len(ids)-1,min(len(ids),count),dtype=int)]
-    w=area_weights(archive.lat,len(archive.lon)).double()
-    w=w/w.sum()
-    sums=torch.zeros(5,C,dtype=torch.float64)
+def _pairs(archive,ids):
+    """Yield two consecutive transformed-ready analyses and their calendar terms."""
     for i in ids:
         pair=torch.from_numpy(np.array(archive.state[i-1:i+1],copy=True))
         if not torch.isfinite(pair).all():
             raise ValueError('Nonfinite training analysis')
+        yield pair,clock(archive.time[i-1:i+1]).double()
+
+
+def _climatology(archive,ids):
+    """Least-squares fit of the eight calendar terms at every cell: [8,C,H,W]."""
+    h,w=len(archive.lat),len(archive.lon)
+    gram=torch.zeros(8,8,dtype=torch.float64)
+    moment=torch.zeros(8,C,h,w,dtype=torch.float64)
+    for pair,terms in _pairs(archive,ids):
+        gram+=terms.T@terms
+        for block in range(0,h,16):
+            sl=slice(block,block+16)
+            moment[:,:,sl]+=torch.einsum('tf,tchw->fchw',terms,transform(pair[:,:,sl]).double())
+    if not torch.linalg.cond(gram)<1e4:
+        raise ValueError('The sampled training frames do not resolve the annual and 00/12 UTC cycles. '
+                         'Train on at least one full year or set training.climatology to "constant"')
+    return torch.linalg.solve(gram,moment.flatten(1)).unflatten(1,(C,h,w))
+
+
+@torch.no_grad()
+def fit_stats(archive,ids,count,harmonic=False):
+    """Background, anomaly scale and 12 h lag correlation, from training pairs only.
+
+    The background is one constant per channel, or with harmonic=True a
+    climatology per grid cell: the annual and semiannual cycle and the
+    00/12 UTC difference with its annual cycle, as given by data.clock.
+    The scale and the lag correlation of the anomalies are one value per
+    channel. A harmonic background takes 8 values per cell and channel.
+    """
+    ids=ids[np.linspace(0,len(ids)-1,min(len(ids),count),dtype=int)]
+    w=area_weights(archive.lat,len(archive.lon)).double()
+    w=w/w.sum()
+    beta=_climatology(archive,ids) if harmonic else None
+    sums=torch.zeros(5,C,dtype=torch.float64)
+    for pair,terms in _pairs(archive,ids):
         # Sum over strips to avoid multiple full-resolution float64 copies.
         for block in range(0,len(archive.lat),16):
             sl=slice(block,block+16)
-            x,y=transform(pair[:,:,sl]).double().unbind(0)
+            both=transform(pair[:,:,sl]).double()
+            if harmonic:
+                both=both-torch.einsum('tf,fchw->tchw',terms,beta[:,:,sl])
+            x,y=both.unbind(0)
             weight=w[0,:,sl]
             for row,v in zip(sums,(x,y,x*x,y*y,x*y)):
                 row.add_((v*weight).sum((-2,-1)))
@@ -88,5 +121,6 @@ def fit_stats(archive,ids,count):
     mean=(x+y)*.5
     var=((xx+yy)*.5-mean.square()).clamp_min(1e-12)
     rho=((xy-x*y)/((xx-x*x).clamp_min(1e-12)*(yy-y*y).clamp_min(1e-12)).sqrt()).clamp(.01,.997)
-    return {'background':mean.float()[:,None,None],'scale':var.sqrt().float()[:,None,None],
+    background=beta.flatten(1).float() if harmonic else mean.float()[:,None,None]
+    return {'background':background,'scale':var.sqrt().float()[:,None,None],
             'rho':rho.float()[:,None,None]}
