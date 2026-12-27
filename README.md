@@ -220,8 +220,11 @@ python -m aerofno.v3.train --data data/atlas --base runs/v32/model.pt --mode lor
 # 0. CUDA용 PyTorch를 설치한 뒤, GPU 경로를 먼저 점검한다. GPU가 있으면 cuda 항목이 함께 실행된다
 python -m pytest tests -k each_device -v
 
-# 1. 자료: 위의 준비 명령에서 기간을 2016년부터로 줄여도 된다(약 2.5 GB)
+# 1. 자료: "사용법"의 준비 명령과 같고, 이 설정에는 2016년부터만 있으면 된다(약 2.5 GB)
 python scripts/atlas_era.py --out data/atlas --start 2016-01-01 --stop 2021-01-16T12
+python scripts/quarter_static.py --out examples/quarter
+python scripts/wide_regions.py --out examples/quarter/regions.npz
+python -m aerofno.v3.data --data data/atlas --source examples/quarter --out data/grid.npz
 
 # 2. 학습
 python -m aerofno.v3.train --data data/atlas --grid data/grid.npz --device cuda --out runs/gpu
