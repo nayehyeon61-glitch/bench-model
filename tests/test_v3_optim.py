@@ -1,16 +1,18 @@
-"""The hybrid optimizer: which parameters Muon trains, and what one step does."""
+"""The hybrid optimizer: which parameters Muon trains, and what one step does. The training entry point with it."""
+import argparse
+import json
 import math
 
 import pytest
 import torch
 
-from aerofno.v3 import optim
+from aerofno.v3 import checkpoint, optim
 from aerofno.v3.data import LEVELS
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.objective import rollout
 from aerofno.v3.physics import Physics
 from aerofno.v3.temporal import configure
-from aerofno.v3.train import validate_config
+from aerofno.v3.train import run, validate_config
 
 
 def test_orthogonalized_matrices_keep_their_directions_and_lose_their_scale():
@@ -115,3 +117,33 @@ def test_one_member_trains_without_noise_on_the_absolute_error(tiny):
                 dict(optimizer='sgd'), dict(muon_lr=0.), dict(muon_lr=math.inf), dict(local_frames=0)):
         with pytest.raises(ValueError):
             validate_config(dict(cfg, training=dict(t, **bad)))
+
+
+def test_training_continues_a_base_and_extends_only_the_knots_that_it_has_not_trained(tiny, tmp_path):
+    net, _, cfg = tiny
+    cfg['period'] = dict(start='2018-01-01T00', validation='2018-01-02T12', stop='2018-01-04T00')
+    cfg['forecast']['steps'] = 1
+    cfg['training'].update(optimizer='muon', extend_knots=True, validation_cases=1, batch=1)
+    with torch.no_grad():
+        for layer in (net.lift, net.mix):
+            layer.B.normal_(generator=torch.Generator().manual_seed(0))
+    for longest in (1, 2):
+        trained = dict(cfg, training=dict(cfg['training'], curriculum=[dict(steps=longest, updates=5)]))
+        base = tmp_path / f'base{longest}.pt'
+        checkpoint.save(base, net, trained, {})
+        config = tmp_path / 'config.json'
+        config.write_text(json.dumps(dict(cfg, training=dict(cfg['training'], curriculum=[
+            dict(steps=1, updates=1, members=1, peak=1.), dict(steps=1, updates=1, peak=.5)]))))
+        out = tmp_path / f'out{longest}'
+        run(argparse.Namespace(data=tmp_path, config=config, out=out, grid=None, atlas=None, base=base, mode='joint',
+                               device='cpu', tf32=False))
+        result = checkpoint.load(out / 'model.pt')[0]
+        assert not torch.equal(result.lift.weight, net.lift.weight)
+        later = result.lift.B[1:]
+        if longest == 1:
+            assert (later == result.lift.B[:1]).all()
+        else:
+            # Muon and AdamW decay weights that got no gradient, so the direction is what stays.
+            torch.testing.assert_close(later / later.norm(), net.lift.B[1:] / net.lift.B[1:].norm())
+        history = [json.loads(line) for line in (out / 'history.jsonl').read_text().splitlines()]
+        assert [r['update'] for r in history] == [1, 2] and all('validation_crps' in r for r in history)

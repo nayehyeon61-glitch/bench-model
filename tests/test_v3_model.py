@@ -12,7 +12,7 @@ from aerofno.v3.data import C, LEVELS
 from aerofno.v3.evaluate import score
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.noise import Stream
-from aerofno.v3.objective import Relay, Rollout, channel_weights, ensemble_score, pool, rollout, validate
+from aerofno.v3.objective import channel_weights, ensemble_score, pool, rollout, validate
 from aerofno.v3.physics import Physics
 from aerofno.v3.predict import _update, trajectories
 from aerofno.v3.scores import crps
@@ -186,6 +186,18 @@ def test_cosine_schedule_and_reshuffled_passes(tiny):
     factor = schedule(cfg)
     assert [factor(0), factor(1), factor(2)] == pytest.approx([.5, 1., 1.])
     assert factor(6) == pytest.approx(.25) and factor(4) == pytest.approx(.625)
+    # With peaks, every stage decays from its own share of the learning rate.
+    stages = [dict(steps=1, updates=6, peak=1.), dict(steps=2, updates=4, peak=.5)]
+    cfg['training']['curriculum'] = stages
+    validate_config(cfg)
+    factor = schedule(cfg)
+    assert [factor(k) for k in (0, 1, 2, 4)] == pytest.approx([.5, 1., 1., .625])
+    assert [factor(k) for k in (6, 8, 10)] == pytest.approx([.5, .375, .25])
+    for wrong in ([stages[0], dict(steps=2, updates=4)], [dict(stages[0], peak=1.5), stages[1]],
+                  [stages[0], dict(stages[1], peak=.1)]):
+        cfg['training']['curriculum'] = wrong
+        with pytest.raises(ValueError):
+            validate_config(cfg)
     ids = np.arange(10, 20)
     order = reshuffled(ids, np.random.default_rng(0))
     passes = np.fromiter(order, np.int64, 30).reshape(3, 10)
@@ -500,65 +512,3 @@ def test_training_validation_and_forecast_run_on_each_device(tiny, device):
             prepare('cuda')
     with pytest.raises(RuntimeError, match='float64'):
         prepare('mps')
-
-
-def test_a_rollout_can_pause_between_windows_without_changing_anything(tiny):
-    net, data, cfg = tiny
-    cfg['training']['detach_every'] = 1
-    physics = Physics(LEVELS)
-    gradients = []
-    for pieces in ([4], [1, 3]):
-        net.zero_grad()
-        whole = Rollout(net.train(), data, [1], 4, cfg, physics, generator=torch.Generator().manual_seed(3))
-        parts = [whole.advance(n) for n in pieces]
-        scores = torch.cat([part[1] for part in parts])
-        total = {name: sum(part[0][name] for part in parts) for name in parts[0][0]}
-        gradients.append((scores, total, [p.grad.clone() for p in net.parameters() if p.grad is not None]))
-    one, two = gradients
-    assert torch.equal(one[0], two[0]) and len(one[2]) == len(two[2])
-    assert all(torch.equal(a, b) for a, b in zip(one[2], two[2]))
-    for name in one[1]:
-        torch.testing.assert_close(one[1][name], two[1][name])
-    with pytest.raises(ValueError):
-        whole.advance(1)
-
-
-def test_a_relay_spreads_its_updates_evenly_over_the_lead_times(tiny):
-    net, data, cfg = tiny
-    cfg['training'].update(detach_every=1, batch=1)
-    physics = Physics(LEVELS)
-    drawn = []
-
-    def cases():
-        while True:
-            drawn.append(len(drawn))
-            yield 1
-
-    relay = Relay(net.train(), data, cases(), 4, cfg, physics)
-    # The first window is that of an ordinary rollout with the same noise, as if the lead weights
-    # of that window summed to its share of the horizon.
-    relay.run(7)
-    first = [p.grad.clone() for p in net.parameters() if p.grad is not None]
-    net.zero_grad()
-    Rollout(net, data, [1], 4, cfg, physics, generator=torch.Generator().manual_seed(7)).advance(1)
-    for mine, plain in zip(first, (p.grad for p in net.parameters() if p.grad is not None)):
-        torch.testing.assert_close(mine, 4*plain)
-    seen = [1]
-    for turn in range(1, 32):
-        runner = relay.runners[turn % 4]
-        seen.append(1 if runner is None else runner.done + 1)
-        relay.run(7 + turn)
-    rounds = [seen[i:i+4] for i in range(0, 32, 4)]
-    # It moves out by one window per round. From then on each round covers every lead time once.
-    assert rounds[:4] == [[1, 1, 1, 1], [1, 2, 2, 2], [2, 1, 3, 3], [3, 2, 1, 4]]
-    assert all(sorted(r) == [1, 2, 3, 4] for r in rounds[3:])
-    assert len(drawn) == sum(r.count(1) for r in rounds)
-
-    stage = dict(steps=4, updates=1, relay=True)
-    good = dict(cfg, forecast=dict(cfg['forecast'], steps=4))
-    validate_config(dict(good, training=dict(cfg['training'], curriculum=[stage])))
-    for wrong in (dict(detach_every=0), dict(detach_every=4), dict(sharpness=.01), dict(curriculum=[dict(stage, relay=1)])):
-        with pytest.raises(ValueError):
-            validate_config(dict(good, training=dict(cfg['training'], **dict(dict(curriculum=[stage]), **wrong))))
-    with pytest.raises(ValueError):
-        Relay(net, data, cases(), 1, cfg, physics)

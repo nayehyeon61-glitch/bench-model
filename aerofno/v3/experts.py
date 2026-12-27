@@ -201,18 +201,20 @@ class Modulation(nn.Module):
         b, h, w, d = x.shape
         n = 12 * self.phases
         table = self.weight[:n].view(12, self.phases, 2 * d)
-        if season is None:
-            place = table[None, :, 0].expand(b, -1, -1)
-        else:
-            phase = torch.cat((season.new_ones(b, 1), season), 1)
-            place = torch.einsum("bk,rkd->brd", phase, table)
-        both = regions.flatten(0, 1) @ place
-        if season is not None:
-            both = both + tilt.reshape(-1, 1) * (season[:, :2] @ self.weight[n:])[:, None]
-        if self.place is not None:
-            both = both + self.place @ self.place_weight
-        both = both.view(b, h, w, 2 * d)
+        # One product: how much every cell has of each source, times the effect of that source.
+        with torch.autocast(x.device.type, enabled=False):
+            share = [regions.flatten(0, 1).expand(b, -1, -1)]
+            if season is None:
+                effect = [table[:, 0].expand(b, -1, -1)]
+            else:
+                phase = torch.cat((season.new_ones(b, 1), season), 1)
+                share.append(tilt.reshape(1, -1, 1).expand(b, -1, -1))
+                effect = [torch.einsum("bk,rkd->brd", phase, table), (season[:, :2] @ self.weight[n:])[:, None]]
+            if self.place is not None:
+                share.append(self.place.expand(b, -1, -1))
+                effect.append(self.place_weight.expand(b, -1, -1))
+            both = (torch.cat(share, -1) @ torch.cat(effect, 1)).view(b, h, w, 2 * d)
         if noise is not None:
             both = both + self.noise(noise, lead)
         scale, shift = both.chunk(2, -1)
-        return x * (1 + scale) + shift
+        return torch.addcmul(x + shift, x, scale)

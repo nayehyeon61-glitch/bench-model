@@ -12,7 +12,7 @@ from . import cells, checkpoint, concepts, local, optim, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, channels, load_grid
 from .model import SphereForecast
-from .objective import Relay, channel_weights, lead_weights, rollout, validate
+from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
 from .temporal import configure, extend, knots_in_steps
 
@@ -68,12 +68,9 @@ def validate_config(cfg):
         raise ValueError('Curriculum steps must not decrease or exceed the forecast horizon')
     if t['curriculum'][-1].get('members') == 1:
         raise ValueError('The last curriculum stage must train an ensemble')
-    relays = [v['steps'] for v in t['curriculum'] if v.get('relay', False)]
-    if any(type(v.get('relay', False)) is not bool for v in t['curriculum']):
-        raise ValueError('relay must be true or false')
-    if relays and (t['sharpness'] or not 0 < t['detach_every'] < min(relays)):
-        # The second gradient of a sharpness-aware step would have to repeat a window that is already over.
-        raise ValueError('A relay stage needs detach_every below its steps, and no sharpness')
+    peaks = [v['peak'] for v in t['curriculum'] if 'peak' in v]
+    if peaks and (len(peaks) < len(horizons) or any(not t['lr_floor'] <= v <= 1 for v in peaks)):
+        raise ValueError('Give every curriculum stage a peak between lr_floor and one, or none of them')
     if t['optimizer'] not in ('adamw', 'muon') or not 0 < t['muon_lr'] < math.inf:
         raise ValueError("optimizer must be 'adamw' or 'muon' with a positive muon_lr")
     if f['steps'] > 30:
@@ -85,15 +82,27 @@ def validate_config(cfg):
 
 
 def schedule(cfg):
-    """Linear warm-up, then a cosine decay to lr_floor over all updates."""
+    """Linear warm-up, then a cosine decay to lr_floor over all updates.
+
+    Stages with a `peak` decay one by one instead, each from its own share of
+    the learning rate. Otherwise the last stages, whose updates cost the most
+    and are therefore few, only see the end of the common decay.
+    """
     t = cfg['training']
-    total = sum(stage['updates'] for stage in t['curriculum'])
+    stages = [(s['updates'], s['peak']) for s in t['curriculum'] if 'peak' in s]
+    stages = stages or [(sum(s['updates'] for s in t['curriculum']), 1.)]
 
     def factor(update):
         if update < t['warmup']:
-            return (update + 1) / t['warmup']
-        progress = (update - t['warmup']) / max(1, total - t['warmup'])
-        return t['lr_floor'] + (1 - t['lr_floor']) * .5 * (1 + math.cos(math.pi * min(progress, 1.)))
+            return (update + 1) / t['warmup'] * stages[0][1]
+        end = 0
+        for updates, peak in stages:
+            start, end = end, end + updates
+            if update < end:
+                break
+        start = max(start, t['warmup'])
+        progress = (update - start) / max(1, end - start)
+        return t['lr_floor'] + (peak - t['lr_floor']) * .5 * (1 + math.cos(math.pi * min(progress, 1.)))
     return factor
 
 
@@ -146,17 +155,8 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None)
     return terms
 
 
-def relay_update(relay, cfg, params, opt, seed):
-    """One optimizer step on the next window of a relay."""
-    opt.zero_grad(set_to_none=True)
-    terms = relay.run(seed)
-    torch.nn.utils.clip_grad_norm_(params, cfg['training']['grad_clip'], error_if_nonfinite=True)
-    opt.step()
-    return terms
-
-
 def _initialize(args, cfg, data, train_ids):
-    """The network and the reports of the parts of its first guess that were fitted here."""
+    """The network, the reports of the parts of its first guess that were fitted here, and its longest rollout so far."""
     arch, t = cfg['architecture'], cfg['training']
     if args.mode == 'lora' and not args.base:
         raise ValueError('LoRA-only training requires a V3 --base model')
@@ -168,13 +168,13 @@ def _initialize(args, cfg, data, train_ids):
                               arch['propagator_modes'], t['propagator_frames'])
 
     reports = {}
-    parent = None
+    parent, learned = None, 0
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
         if old['architecture'] != arch:
             raise ValueError('Base and new architecture differ')
-        parent = old['period']
+        parent, learned = old['period'], old['training']['curriculum'][-1]['steps']
     elif args.atlas:
         net = checkpoint.from_atlas(args.atlas, arch, data.lat, data.lon)
         source = json.loads((args.atlas / 'lock.json').read_text())['config']
@@ -202,7 +202,7 @@ def _initialize(args, cfg, data, train_ids):
     for key in ('validation','stop'):
         if parent and np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
-    return net, reports
+    return net, reports, learned
 
 
 def prepare(device, tf32=False):
@@ -242,7 +242,7 @@ def run(args):
     cases = heldout[np.linspace(0, len(heldout)-1, min(len(heldout), t['validation_cases']), dtype=int)]
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-    net, fits = _initialize(args, cfg, data, initial)
+    net, fits, learned = _initialize(args, cfg, data, initial)
     net = net.to(device)
     physics = Physics(LEVELS).to(device)
     params = configure(net, args.mode)
@@ -262,18 +262,14 @@ def run(args):
     for stage in t['curriculum']:
         n = stage['steps']
         order = reshuffled(windows[n], rng)
-        relay = Relay(net, data, order, n, cfg, physics, stage.get('members')) if stage.get('relay') else None
         for step in range(1, stage['updates']+1):
             net.train()
-            seed = t['seed'] + global_step
-            if relay:
-                terms = relay_update(relay, cfg, params, opt, seed)
-            else:
-                ids = np.fromiter(order, np.int64, t['batch'])
-                terms = update(net, data, ids, n, cfg, physics, params, opt, seed, stage.get('members'))
+            ids = np.fromiter(order, np.int64, t['batch'])
+            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step, stage.get('members'))
             decay.step()
             global_step += 1
-            if step == stage['updates'] and t['extend_knots'] and not args.base:
+            if step == stage['updates'] and t['extend_knots'] and n >= learned:
+                # The later knots of a base that has seen longer rollouts are trained already.
                 extend(net, n)
             if step % t['check_every'] and step != stage['updates']:
                 continue
