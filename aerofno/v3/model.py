@@ -13,6 +13,7 @@ from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, _axes
 from .experts import HierarchicalMoE
 from .noise import Memory, SphereNoise
+from .propagator import Propagator
 from .temporal import TimeLinear
 
 
@@ -30,10 +31,11 @@ class Stage(nn.Module):
         self.map=linear(d,12)
         self.project=linear(d+20,d)
         self.moe=HierarchicalMoE(d,cfg['hidden'],cfg['groups'],cfg['experts'],
-                                cfg['top_groups'],cfg['top_experts'],cfg['chunk'],linear)
+                                cfg['top_groups'],cfg['top_experts'],cfg['chunk'],linear,
+                                cfg['seasonal_routing'])
         self.moe_gain=nn.Parameter(torch.tensor(.1))
 
-    def forward(self,h,pool,regions,lead):
+    def forward(self,h,pool,regions,lead,season=None,tilt=None):
         b,n,m,d=h.shape
         x=self.norm(h)
         q,k,v=self.qkv(pool@x.flatten(1,2)+self.token,lead).chunk(3,-1)
@@ -43,7 +45,7 @@ class Stage(nn.Module):
         a,c=self.map(x,lead).chunk(2,-1)
         features=torch.cat((x,wave,symmetric(self.index,a),algebraic(self.index,c)),-1)
         shared=h+.5*F.silu(self.project(features,lead))+.15*update.view_as(h)
-        residual,aux=self.moe(x,regions,lead)
+        residual,aux=self.moe(x,regions,lead,season,tilt)
         return shared+self.moe_gain.tanh()*residual,aux
 
 
@@ -54,6 +56,11 @@ class SphereForecast(nn.Module):
     sample is a deterministic function of the two states and of the noise
     fields, so different noise gives different ensemble members. No future
     analysis, ground mask or forecast from a comparator is an input.
+
+    The sample is a first guess plus `prior` times the network output. The
+    first guess is the damped persistence rho * x, replaced by a fitted linear
+    propagator inside the span of its modes when propagator_modes is positive.
+    `prior` is the spread that the first guess leaves per variable.
     """
     def __init__(self,cfg,lat,lon,static,regions,stats):
         super().__init__()
@@ -84,7 +91,11 @@ class SphereForecast(nn.Module):
         if (not self.background.isfinite().all() or not self.scale.isfinite().all()
                 or not self.rho.isfinite().all() or (self.scale<=0).any() or (self.rho.abs()>=1).any()):
             raise ValueError('Invalid normalization statistics')
-        self.register_buffer('prior',(1-self.rho.square()).sqrt(),persistent=False)
+        self.register_buffer('prior',(1-self.rho.square()).sqrt())
+        self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
+                             .expand(h,w).contiguous(),persistent=False)
+        self.seasonal=cfg['seasonal_routing']
+        self.guess=None
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
         self.field=SphereNoise(lat,w,cfg['noise_degree'],cfg['noise_lengths_km'])
@@ -111,6 +122,29 @@ class SphereForecast(nn.Module):
         self.final=nn.ModuleList([nn.LayerNorm(d),linear(d,2*d),nn.SiLU(),linear(2*d,C)])
         nn.init.normal_(self.final[-1].weight,std=.01)
         nn.init.zeros_(self.final[-1].bias)
+        if cfg['propagator_modes']:
+            self.guess=Propagator(lat,w,cfg['propagator_degree'],cfg['propagator_modes'])
+            # The trunk is told what the propagator already forecasts. It is created
+            # last and starts at zero, so the other weights start as without it.
+            self.hint=linear(C,d,bias=False)
+            nn.init.zeros_(self.hint.weight)
+            if 'operator' in stats:
+                self.install(stats)
+
+    @torch.no_grad()
+    def install(self,fitted):
+        """Adopt a fitted propagator and the spread that it leaves to the network."""
+        if self.guess is None:
+            raise ValueError('This architecture has no propagator')
+        spread=fitted['spread'].to(self.prior)
+        if spread.shape!=self.prior.shape or not spread.isfinite().all() or (spread<=0).any():
+            raise ValueError('Invalid spread around the propagator')
+        for name in ('modes','feature_scale','operator'):
+            buffer,value=getattr(self.guess,name),fitted[name]
+            if value.shape!=buffer.shape or not value.isfinite().all():
+                raise ValueError(f'Invalid propagator {name}')
+            buffer.copy_(value)
+        self.prior.copy_(spread)
 
     def climate(self,calendar):
         if self.background.ndim==3:
@@ -134,8 +168,8 @@ class SphereForecast(nn.Module):
         x=torch.cat((bottom,x,top),2)
         return layer(torch.cat((x[...,-1:],x,x[...,:1]),3)).permute(0,2,3,1)
 
-    def _stage(self,i,h,lead):
-        args=(h,self.pool,self.regions,lead)
+    def _stage(self,i,h,lead,season):
+        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None)
         if self.use_checkpoint and self.training and torch.is_grad_enabled():
             return checkpoint(self.stages[i],*args,use_reentrant=False)
         return self.stages[i](*args)
@@ -160,22 +194,30 @@ class SphereForecast(nn.Module):
                         calendar[:,2,:,None,None].expand(-1,-1,*self.shape)),1)
         z=torch.cat((x.clamp(-6,6),dx.clamp(-5,5),meta),1)
         h=self.lift(z.permute(0,2,3,1),lead)
+        first=self.rho*x
+        if self.guess is not None:
+            # x - dx is the encoded earlier state.
+            change=self.guess(x,x-dx,self.rho)
+            first=first+change
+            h=h+self.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
         if noise is not None:
             h=h+self.stir(noise,lead)
-        h,loss_a=self._stage(0,h,lead)
+        # Annual and semiannual phase of the valid time, for the routers only.
+        season=calendar[:,2,1:5] if self.seasonal else None
+        h,loss_a=self._stage(0,h,lead,season)
         waves=self.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
         h=h+self.longwave(waves,lead)+.7*self.mix(self._stencil(self.spatial,h),lead)
-        h,loss_b=self._stage(1,h,lead)
+        h,loss_b=self._stage(1,h,lead,season)
         src=self.trace(now,old).flatten(1,2)
         advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
         delta=(advected-current[:,5:])/self.scale[5:]
         h=h+.32*self.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
-        h,loss_c=self._stage(2,h,lead)
+        h,loss_c=self._stage(2,h,lead,season)
         h=h+.6*self._stencil(self.spatial2,F.silu(h))
-        h,loss_d=self._stage(3,h,lead)
+        h,loss_d=self._stage(3,h,lead,season)
         norm,expand,activation,readout=self.final
         hidden=expand(norm(h),lead)
         if noise is not None:
             hidden=hidden+self.spark(noise,lead)
         delta=readout(activation(hidden),lead).permute(0,3,1,2)
-        return self.rho*x+self.prior*delta,(loss_a+loss_b+loss_c+loss_d)*.25
+        return first+self.prior*delta,(loss_a+loss_b+loss_c+loss_d)*.25

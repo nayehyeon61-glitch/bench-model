@@ -75,8 +75,9 @@ def from_atlas(root, arch, lat, lon):
     """Import the original 5.625-degree Atlas backbone, with new branches gated off.
 
     Atlas has no noise input and reads out a mean and a spread. The mean
-    rows of its readout initialize the sample readout. The noise projections
-    and the noise memory keep their fresh initial values.
+    rows of its readout initialize the sample readout. The noise projections,
+    the noise memory and the projection of the first guess keep their fresh
+    initial values. A propagator is fitted afterwards by the training entry point.
     """
     root = Path(root)
     lock = json.loads((root / 'lock.json').read_text())
@@ -92,7 +93,7 @@ def from_atlas(root, arch, lat, lon):
     _geometry(s['static'].numpy(), regions.numpy(), lat, lon)
     stats = dict(background=s['beta'], rho=s['rho'], scale=s['scale'])
     net = SphereForecast(arch, lat, lon, s['static'], regions, stats)
-    fresh = ('stir.', 'spark.')
+    fresh = ('stir.', 'spark.', 'hint.')
     for name, param in net.named_parameters():
         if name.endswith('.moe_gain'):
             param.zero_()

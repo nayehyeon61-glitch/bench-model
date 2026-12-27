@@ -52,16 +52,24 @@ def _balance(traffic):
 
 
 class HierarchicalMoE(nn.Module):
-    """Weather-, geography- and lead-dependent routing with no capacity limit.
+    """Weather-, geography-, season- and lead-dependent routing with no capacity limit.
 
     Each token reaches top_groups parents and top_experts leaves *per parent*.
     Both gates see 7 continental and 5 ocean fractions plus lead / 30. Parents
     learn how to group the regions and weather states. A linear_factory
     may supply temporal LoRA layers with a forward(x, lead) interface.
+
+    With seasonal=True both gates also get one annual and one semiannual cycle
+    per region (regional fractions times the four calendar harmonics) and the
+    annual cycle times sin(latitude), which has opposite signs in the two
+    hemispheres. An expert can then serve, say, the winter storm track of one
+    ocean. These weights start at zero, so the routing starts as without them.
     """
 
+    SEASONAL = 12 * 4 + 2
+
     def __init__(self, width, hidden, groups, experts, top_groups, top_experts,
-                 chunk, linear_factory=None):
+                 chunk, linear_factory=None, seasonal=False):
         super().__init__()
         sizes = (width, hidden, groups, experts, top_groups, top_experts, chunk)
         if any(type(n) is not int or n < 1 for n in sizes):
@@ -72,15 +80,22 @@ class HierarchicalMoE(nn.Module):
         self.top_groups, self.top_experts = top_groups, top_experts
         self.parent = nn.Linear(width + 13, groups)
         self.local = nn.ModuleList(nn.Linear(width + 13, experts) for _ in range(groups))
+        self.seasonal = bool(seasonal)
+        if self.seasonal:
+            self.parent_season = nn.Parameter(torch.zeros(groups, self.SEASONAL))
+            self.local_season = nn.Parameter(torch.zeros(groups, experts, self.SEASONAL))
         self.bank = nn.ModuleList(
             nn.ModuleList(_Expert(width, hidden, linear_factory) for _ in range(experts))
             for _ in range(groups)
         )
 
-    def _block(self, x, geo, lead):
+    def _block(self, x, geo, lead, cycle=None):
         time = x.new_full((len(x), 1), lead / 30)
         inputs = torch.cat((x, geo.to(x), time), dim=1)
-        parents, coarse = _dispatch(self.parent(inputs), self.top_groups)
+        top = self.parent(inputs)
+        if cycle is not None:
+            top = top + cycle @ self.parent_season.T
+        parents, coarse = _dispatch(top, self.top_groups)
         fine = []
         out = torch.zeros_like(x)
         for g, (rows, group_mass) in enumerate(parents):
@@ -88,6 +103,8 @@ class HierarchicalMoE(nn.Module):
                 fine.append(coarse.new_zeros(len(self.bank[g])))
                 continue
             logits = self.local[g](inputs.index_select(0, rows))
+            if cycle is not None:
+                logits = logits + cycle.index_select(0, rows) @ self.local_season[g].T
             children, load = _dispatch(logits, self.top_experts)
             fine.append(load)
             for e, (local_rows, expert_mass) in enumerate(children):
@@ -99,10 +116,12 @@ class HierarchicalMoE(nn.Module):
                 out.index_add_(0, tokens, (y * weight[:, None]).to(x.dtype))
         return out, coarse, torch.stack(fine)
 
-    def forward(self, x, regions, lead):
+    def forward(self, x, regions, lead, season=None, tilt=None):
         """Return a [B,H,W,D] residual and a scalar routing loss.
 
         regions has shape [H,W,12]. Lead is the forecast step in 12 h units.
+        A seasonal router also needs season [B,4], the sine and cosine of the
+        annual and the semiannual phase, and tilt [H,W], the sine of latitude.
         """
         if x.ndim != 4 or x.shape[-1] != self.width or not x.numel():
             raise ValueError("Expected a nonempty [B,H,W,width] latent field")
@@ -110,14 +129,25 @@ class HierarchicalMoE(nn.Module):
             raise ValueError("Expected matching [H,W,12] regional fractions")
         if type(lead) is not int or not 1 <= lead <= 30:
             raise ValueError("Expected a forecast step from 1 to 30")
+        if self.seasonal and (season is None or tilt is None or season.shape != (len(x), 4)
+                              or tilt.shape != x.shape[1:3]):
+            raise ValueError("A seasonal router needs season [B,4] and tilt [H,W]")
         flat = x.reshape(-1, self.width)
         geo = regions.reshape(-1, 12)
         outputs = []
         parent_total = child_total = 0
         for start in range(0, len(flat), self.chunk):
             block = flat[start:start+self.chunk]
-            sites = torch.arange(start, start+len(block), device=x.device) % len(geo)
-            y, parent, child = self._block(block, geo.index_select(0, sites), lead)
+            tokens = torch.arange(start, start+len(block), device=x.device)
+            sites = tokens % len(geo)
+            local = geo.index_select(0, sites)
+            cycle = None
+            if self.seasonal:
+                phase = season.index_select(0, tokens // len(geo)).to(block)
+                lean = tilt.reshape(-1).index_select(0, sites).to(block)
+                cycle = torch.cat(((local.to(block)[:, :, None] * phase[:, None, :]).flatten(1),
+                                   lean[:, None] * phase[:, :2]), 1)
+            y, parent, child = self._block(block, local, lead, cycle)
             outputs.append(y)
             parent_total = parent_total + parent
             child_total = child_total + child

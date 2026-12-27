@@ -61,13 +61,13 @@ def configure(model,mode):
     The lora mode also learns the noise memory, so that the spread of an
     adapted model can be recalibrated without touching the base weights.
     transfer learns every branch that an imported Atlas backbone lacks:
-    the experts and the two projections of the noise.
+    the experts, the two projections of the noise and that of the first guess.
     """
     if mode not in {'backbone','joint','lora','transfer'}:
         raise ValueError(mode)
     for name,p in model.named_parameters():
         low=is_adapter(name)
-        branch='.moe.' in name or name.endswith('.moe_gain') or name.startswith(('stir.','spark.'))
+        branch='.moe.' in name or name.endswith('.moe_gain') or name.startswith(('stir.','spark.','hint.'))
         train=(mode=='joint' or (mode=='lora' and low) or
                (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
         p.requires_grad_(train)

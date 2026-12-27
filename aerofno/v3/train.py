@@ -2,12 +2,13 @@
 import argparse
 import json
 import math
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from . import checkpoint
+from . import checkpoint, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, load_grid
 from .model import SphereForecast
@@ -30,11 +31,13 @@ def validate_config(cfg):
             and 0 < t['grad_clip'] < math.inf and 0 <= t['lr_floor'] <= 1
             and 0 <= t['fairness'] <= 1 and 0 <= t['sharpness'] < math.inf):
         raise ValueError('Invalid optimizer, fairness or sharpness settings')
-    for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs')):
+    for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
-    counts = [t[k] for k in ('batch','validation_cases','normalization_frames',
-                               'check_every','validation_members')]
+    if type(a['seasonal_routing']) is not bool:
+        raise ValueError('seasonal_routing must be true or false')
+    counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
+                               'check_every','validation_members')] + [a['propagator_degree']]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
     counts += [a['noise_degree'], *t['pool_factors']]
@@ -122,11 +125,18 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed):
 
 
 def _initialize(args, cfg, data, train_ids):
-    arch = cfg['architecture']
+    """The network and, when a propagator was fitted here, the report of that fit."""
+    arch, t = cfg['architecture'], cfg['training']
     if args.mode == 'lora' and not args.base:
         raise ValueError('LoRA-only training requires a V3 --base model')
     if args.grid and args.mode == 'transfer':
         raise ValueError('Transfer requires --atlas or --base')
+
+    def first_guess(stats):
+        return propagator.fit(data, train_ids, stats, arch['propagator_degree'],
+                              arch['propagator_modes'], t['propagator_frames'])
+
+    report = None
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
@@ -137,20 +147,44 @@ def _initialize(args, cfg, data, train_ids):
         net = checkpoint.from_atlas(args.atlas, arch, data.lat, data.lon)
         source = json.loads((args.atlas / 'lock.json').read_text())['config']
         parent = dict(validation=source['validation_start'], stop=source['test_start'])
+        if arch['propagator_modes']:
+            # Atlas has no propagator. Fit one around its own normalization.
+            fitted, report = first_guess({k: getattr(net, k) for k in checkpoint.STATS})
+            net.install(fitted)
     else:
         static, regions = load_grid(args.grid, data.lat, data.lon)
-        stats = fit_stats(data, train_ids, cfg['training']['normalization_frames'],
-                          cfg['training']['climatology'] == 'harmonic')
-        return SphereForecast(arch, data.lat, data.lon, static, regions, stats)
+        stats = fit_stats(data, train_ids, t['normalization_frames'], t['climatology'] == 'harmonic')
+        if arch['propagator_modes']:
+            fitted, report = first_guess(stats)
+            stats.update(fitted)
+        return SphereForecast(arch, data.lat, data.lon, static, regions, stats), report
     for key in ('validation','stop'):
         if np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
-    return net
+    return net, report
+
+
+def prepare(device, tf32=False):
+    """Settings of the accelerator. Returns the device.
+
+    tf32 lets an Ampere or newer NVIDIA GPU round float32 products to 10
+    mantissa bits, which is faster. The float64 linear algebra of the noise
+    memory is not affected.
+    """
+    device = torch.device(device)
+    if device.type == 'cuda':
+        if not torch.cuda.is_available():
+            raise RuntimeError('CUDA was requested but this PyTorch build or machine has none')
+        torch.backends.cuda.matmul.allow_tf32 = bool(tf32)
+        torch.backends.cudnn.allow_tf32 = bool(tf32)
+    return device
 
 
 def run(args):
     cfg = json.loads(args.config.read_text())
     validate_config(cfg)
+    device = prepare(args.device, args.tf32)
+    began = time.monotonic()
     t, p = cfg['training'], cfg['period']
     torch.manual_seed(t['seed'])
     rng = np.random.default_rng(t['seed'])
@@ -165,8 +199,9 @@ def run(args):
     cases = heldout[np.linspace(0, len(heldout)-1, min(len(heldout), t['validation_cases']), dtype=int)]
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-    net = _initialize(args, cfg, data, initial).to(args.device)
-    physics = Physics(LEVELS).to(args.device)
+    net, first_guess = _initialize(args, cfg, data, initial)
+    net = net.to(device)
+    physics = Physics(LEVELS).to(device)
     params = configure(net, args.mode)
     opt = torch.optim.AdamW(params, lr=t['lr'], weight_decay=t['weight_decay'])
     decay = torch.optim.lr_scheduler.LambdaLR(opt, schedule(cfg))
@@ -174,6 +209,8 @@ def run(args):
     meta = dict(config=cfg, mode=args.mode, source=str(source), sha256=checkpoint.digest(source),
                 shape=list(net.shape), trainable=sum(v.numel() for v in params),
                 total=sum(v.numel() for v in net.parameters()), surface_mask=data.surface is not None,
+                propagator=first_guess, device=str(device),
+                accelerator=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
                 validation_inits=[str(data.time[i]) for i in cases])
     (out / 'run.json').write_text(json.dumps(meta, indent=2))
     best = math.inf
@@ -190,8 +227,10 @@ def run(args):
             global_step += 1
             if step % t['check_every'] and step != stage['updates']:
                 continue
-            record = dict(update=global_step, horizon_steps=n,
+            record = dict(update=global_step, horizon_steps=n, seconds=round(time.monotonic() - began, 1),
                           batch={k: float(v) for k, v in terms.items()})
+            if device.type == 'cuda':
+                record['gpu_peak_gb'] = round(torch.cuda.max_memory_allocated(device) / 2**30, 3)
             # Select on the full forecast horizon, once training has reached its longest rollout.
             if n == final:
                 score, curve = validate(net, data, cases, horizon, cfg)
@@ -226,6 +265,7 @@ def main():
     source.add_argument('--base', type=Path, help='Full V3 model.pt')
     parser.add_argument('--mode', choices=['joint','backbone','transfer','lora'], default='joint')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--tf32', action='store_true', help='Faster float32 products on recent NVIDIA GPUs')
     run(parser.parse_args())
 
 

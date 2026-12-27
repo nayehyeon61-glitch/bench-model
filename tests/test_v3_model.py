@@ -25,7 +25,8 @@ from aerofno.v3.train import reshuffled, schedule, update, validate_config
 def small(cfg):
     cfg['architecture'].update(width=12, degree=2, harmonics=4, modes=3, rank=2,
                                hidden=16, groups=2, experts=2, top_groups=1, top_experts=1,
-                               noise_degree=2, noise_lengths_km=[4000, 0], noise_pairs=2)
+                               noise_degree=2, noise_lengths_km=[4000, 0], noise_pairs=2,
+                               propagator_degree=2, propagator_modes=0)
     cfg['training'].update(curriculum=[{'steps': 2, 'updates': 1}], pool_factors=[2],
                            validation_members=3, validation_cases=2, warmup=0)
     cfg['forecast'].update(steps=2, members=3, member_batch=2)
@@ -88,7 +89,7 @@ def test_parameter_ownership(tiny, mode):
     assert params
     for key, p in net.named_parameters():
         low = is_adapter(key)
-        branch = '.moe.' in key or key.endswith('.moe_gain') or key.startswith(('stir.', 'spark.'))
+        branch = '.moe.' in key or key.endswith('.moe_gain') or key.startswith(('stir.', 'spark.', 'hint.'))
         assert p.requires_grad == dict(joint=True, backbone=not low,
                                         lora=low, transfer=low or branch)[mode]
     assert is_adapter('memory.decay') and is_adapter('stir.A') and not is_adapter('stir.weight')
@@ -348,3 +349,151 @@ def test_harmonic_background_follows_the_calendar_and_round_trips(tiny):
     with pytest.raises(ValueError):
         SphereForecast(cfg['architecture'], net.latitude.numpy(), net.longitude.numpy(),
                        net.static, net.regions, dict(stats, background=beta.flatten(1)[:4]))
+
+
+def test_first_guess_is_damped_persistence_until_a_propagator_is_installed(tiny, tmp_path):
+    from aerofno.v3.data import clock
+
+    net, data, cfg = tiny
+    assert net.guess is None
+    torch.testing.assert_close(net.prior, (1 - net.rho.square()).sqrt())
+    arch = dict(cfg['architecture'], propagator_modes=3)
+    twin = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,
+                          {k: getattr(net, k) for k in checkpoint.STATS})
+    keys = twin.load_state_dict(net.state_dict(), strict=False)
+    assert set(keys.missing_keys) == {'guess.modes', 'guess.feature_scale', 'guess.operator',
+                                      'hint.weight', 'hint.A', 'hint.B'}
+    assert not twin.hint.weight.any() and twin.hint.weight.requires_grad
+    assert not keys.unexpected_keys
+    old, now = data.batch([1], 0)[0].unbind(1)
+    calendar = clock(data.time[0:3])[None]
+    noise = Stream(net, 1, 1, torch.Generator().manual_seed(0)).next()
+    net.eval(), twin.eval()
+    with torch.no_grad():
+        plain = net(old, now, calendar, 1, noise)[0]
+        torch.testing.assert_close(twin(old, now, calendar, 1, noise)[0], plain)
+
+    rng = torch.Generator().manual_seed(3)
+    fitted = dict(modes=torch.linalg.qr(torch.randn(twin.guess.modes.shape, generator=rng))[0],
+                  feature_scale=torch.rand(3, generator=rng) + .5,
+                  operator=torch.randn(6, 3, generator=rng) * .3,
+                  spread=torch.rand(C, 1, 1, generator=rng) * .4 + .1)
+    twin.install(fitted)
+    torch.testing.assert_close(twin.prior, fitted['spread'])
+    x, before = twin.encode(now, calendar[:, 1]), twin.encode(old, calendar[:, 0])
+    with torch.no_grad():
+        first = twin.rho * x + twin.guess(x, before, twin.rho)
+        moved = twin(old, now, calendar, 1, noise)[0]
+        # The network output is unchanged. It is now scaled by the installed spread.
+        delta = (plain - net.rho * x) / net.prior
+        torch.testing.assert_close(moved, first + twin.prior * delta, rtol=1e-4, atol=1e-5)
+    assert (first - twin.rho * x).abs().max() > 1e-3
+    # The trunk reads the first guess through its own projection, once that has weights.
+    with torch.no_grad():
+        twin.hint.weight.normal_(std=.2, generator=rng)
+        told = twin(old, now, calendar, 1, noise)[0]
+    assert (told - moved).abs().max() > 1e-4
+    moved = told
+    path = tmp_path / 'guess.pt'
+    checkpoint.save(path, twin, dict(cfg, architecture=arch), {})
+    restored, saved = checkpoint.load(path)
+    assert saved['architecture']['propagator_modes'] == 3
+    torch.testing.assert_close(restored.prior, twin.prior)
+    torch.testing.assert_close(restored.guess.operator, twin.guess.operator)
+    with torch.no_grad():
+        torch.testing.assert_close(restored(old, now, calendar, 1, noise)[0], moved)
+    with pytest.raises(ValueError, match='no propagator'):
+        net.install(fitted)
+    with pytest.raises(ValueError, match='spread'):
+        twin.install(dict(fitted, spread=torch.zeros(C, 1, 1)))
+    for bad in (dict(propagator_modes=-1), dict(seasonal_routing=1), dict(propagator_degree=0)):
+        with pytest.raises(ValueError):
+            validate_config(dict(cfg, architecture=dict(cfg['architecture'], **bad)))
+    with pytest.raises(ValueError):
+        validate_config(dict(cfg, training=dict(cfg['training'], propagator_frames=0)))
+
+
+def test_seasonal_routing_reaches_every_stage_and_can_be_switched_off(tiny):
+    from aerofno.v3.data import clock
+
+    net, data, cfg = tiny
+    assert cfg['architecture']['seasonal_routing'] and all(s.moe.seasonal for s in net.stages)
+    old, now = data.batch([1], 0)[0].unbind(1)
+    winter = clock(data.time[0:3])[None]
+    summer = clock(data.time[0:3] + np.timedelta64(182, 'D'))[None]
+    # Only the routers may see the difference: give both calls the same other calendar inputs.
+    seen = []
+    hook = net.stages[0].moe.register_forward_pre_hook(lambda module, args: seen.append(args[3]))
+    net.eval()
+    with torch.no_grad():
+        net(old, now, winter, 1)
+        net(old, now, summer, 1)
+    hook.remove()
+    torch.testing.assert_close(seen[0], winter[:, 2, 1:5])
+    assert (seen[0] - seen[1]).abs().max() > 1
+    plain = SphereForecast(dict(cfg['architecture'], seasonal_routing=False), net.latitude.numpy(),
+                           net.longitude.numpy(), net.static, net.regions,
+                           {k: getattr(net, k) for k in checkpoint.STATS})
+    keys = plain.load_state_dict(net.state_dict(), strict=False)
+    assert not keys.missing_keys and len(keys.unexpected_keys) == 8
+    assert all(k.endswith(('parent_season', 'local_season')) for k in keys.unexpected_keys)
+    with torch.no_grad():
+        # The seasonal weights start at zero, so both networks agree until they are trained.
+        torch.testing.assert_close(plain.eval()(old, now, winter, 1)[0], net(old, now, winter, 1)[0])
+
+
+DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_training_validation_and_forecast_run_on_each_device(tiny, device):
+    """One pass through every entry point. The cuda case runs wherever a GPU is present."""
+    import copy
+    import math
+
+    from aerofno.v3.data import clock
+    from aerofno.v3.train import prepare
+
+    net, data, cfg = tiny
+    arch = dict(cfg['architecture'], propagator_modes=3)
+    cfg = dict(cfg, architecture=arch)
+    twin = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,
+                          {k: getattr(net, k) for k in checkpoint.STATS})
+    twin.load_state_dict(net.state_dict(), strict=False)
+    rng = torch.Generator().manual_seed(3)
+    twin.install(dict(modes=torch.linalg.qr(torch.randn(twin.guess.modes.shape, generator=rng))[0],
+                      feature_scale=torch.rand(3, generator=rng) + .5,
+                      operator=torch.randn(6, 3, generator=rng) * .3,
+                      spread=torch.rand(C, 1, 1, generator=rng) * .4 + .1))
+    with torch.no_grad():
+        twin.hint.weight.normal_(std=.2, generator=rng)
+    target = prepare(device)
+    moved = copy.deepcopy(twin).to(target)
+    assert all(v.device.type == target.type for v in (*moved.buffers(), *moved.parameters()))
+    old, now = data.batch([1], 0)[0].unbind(1)
+    calendar = clock(data.time[0:3])[None]
+    # A router picks one expert here, and rounding may pick another on another device.
+    # Compare the two devices with the expert branch muted. It still runs.
+    gains = [stage.moe_gain.detach().clone() for stage in moved.stages]
+    with torch.no_grad():
+        for reference_stage, stage in zip(twin.stages, moved.stages):
+            reference_stage.moe_gain.zero_(), stage.moe_gain.zero_()
+        noise = Stream(twin, 1, 1, torch.Generator().manual_seed(0)).next()
+        expected = twin.eval()(old, now, calendar, 1, noise)[0]
+        actual = moved.eval()(old.to(target), now.to(target), calendar.to(target), 1, noise.to(target))[0]
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-3, atol=1e-4)
+        for stage, gain in zip(moved.stages, gains):
+            stage.moe_gain.copy_(gain)
+    params = configure(moved.train(), 'joint')
+    opt = torch.optim.AdamW(params, lr=1e-3)
+    before = moved.lift.weight.detach().clone()
+    terms = update(moved, data, np.array([1]), 2, cfg, Physics(LEVELS).to(target), params, opt, 0)
+    assert all(math.isfinite(float(v)) for v in terms.values())
+    assert not torch.equal(moved.lift.weight, before) and moved.hint.weight.grad is not None
+    score_, curve = validate(moved, data, [1, 2], 2, cfg)
+    assert math.isfinite(score_) and len(curve) == 2
+    fields = [y for _, _, y in trajectories(moved.eval(), data.batch([1], 0)[0][0], data.time[1], cfg['forecast'])]
+    assert len(fields) == 4 and all(y.device.type == 'cpu' and y.isfinite().all() for y in fields)
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match='CUDA'):
+            prepare('cuda')
