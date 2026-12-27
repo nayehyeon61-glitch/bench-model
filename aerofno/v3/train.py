@@ -12,7 +12,7 @@ from . import cells, checkpoint, concepts, local, optim, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, channels, load_grid
 from .model import SphereForecast
-from .objective import channel_weights, lead_weights, rollout, validate
+from .objective import Relay, channel_weights, lead_weights, rollout, validate
 from .physics import Physics
 from .temporal import configure, extend, knots_in_steps
 
@@ -68,6 +68,12 @@ def validate_config(cfg):
         raise ValueError('Curriculum steps must not decrease or exceed the forecast horizon')
     if t['curriculum'][-1].get('members') == 1:
         raise ValueError('The last curriculum stage must train an ensemble')
+    relays = [v['steps'] for v in t['curriculum'] if v.get('relay', False)]
+    if any(type(v.get('relay', False)) is not bool for v in t['curriculum']):
+        raise ValueError('relay must be true or false')
+    if relays and (t['sharpness'] or not 0 < t['detach_every'] < min(relays)):
+        # The second gradient of a sharpness-aware step would have to repeat a window that is already over.
+        raise ValueError('A relay stage needs detach_every below its steps, and no sharpness')
     if t['optimizer'] not in ('adamw', 'muon') or not 0 < t['muon_lr'] < math.inf:
         raise ValueError("optimizer must be 'adamw' or 'muon' with a positive muon_lr")
     if f['steps'] > 30:
@@ -136,6 +142,15 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None)
             for p, shift in zip(moved, shifts):
                 p.sub_(shift)
     torch.nn.utils.clip_grad_norm_(params, t['grad_clip'], error_if_nonfinite=True)
+    opt.step()
+    return terms
+
+
+def relay_update(relay, cfg, params, opt, seed):
+    """One optimizer step on the next window of a relay."""
+    opt.zero_grad(set_to_none=True)
+    terms = relay.run(seed)
+    torch.nn.utils.clip_grad_norm_(params, cfg['training']['grad_clip'], error_if_nonfinite=True)
     opt.step()
     return terms
 
@@ -247,10 +262,15 @@ def run(args):
     for stage in t['curriculum']:
         n = stage['steps']
         order = reshuffled(windows[n], rng)
+        relay = Relay(net, data, order, n, cfg, physics, stage.get('members')) if stage.get('relay') else None
         for step in range(1, stage['updates']+1):
             net.train()
-            ids = np.fromiter(order, np.int64, t['batch'])
-            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step, stage.get('members'))
+            seed = t['seed'] + global_step
+            if relay:
+                terms = relay_update(relay, cfg, params, opt, seed)
+            else:
+                ids = np.fromiter(order, np.int64, t['batch'])
+                terms = update(net, data, ids, n, cfg, physics, params, opt, seed, stage.get('members'))
             decay.step()
             global_step += 1
             if step == stage['updates'] and t['extend_knots'] and not args.base:
