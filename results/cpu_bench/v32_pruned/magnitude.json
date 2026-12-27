@@ -1,0 +1,36 @@
+{
+  "base_sha256": "35a69df74d0836987cc93ef12228e33a54920f17aecf781e277060ec9a018278",
+  "criterion": "magnitude",
+  "sparsity": 0.5,
+  "weights": {
+    "prunable": 2426880,
+    "removed": 1213440,
+    "parameters": 3943647
+  },
+  "reconstruct": false,
+  "inputs": null,
+  "calibration": "generated",
+  "samples": 128,
+  "batch": 8,
+  "epochs": 10,
+  "lr": 0.0002,
+  "seed": 0,
+  "error": {
+    "calibration": [
+      0.01646574926892,
+      0.023876680094463643,
+      0.02691927252479565,
+      0.02181914674456422
+    ],
+    "heldout": [
+      0.014211920328562814,
+      0.021427658239448765,
+      0.024612078645313073,
+      0.02089409390848702
+    ]
+  },
+  "validation_crps": {
+    "dense": 0.7519922256469727,
+    "pruned": 0.7627319097518921
+  }
+}
