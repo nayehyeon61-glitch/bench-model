@@ -72,12 +72,26 @@ def schedule(cfg):
     return factor
 
 
+def reshuffled(ids, rng):
+    """Endless stream of training starts, in a fresh random order for every pass.
+
+    Drawing without replacement within a pass converges faster than independent
+    draws once training lasts several passes (Ahn, Yun and Sra, 2020; Cha, Lee
+    and Yun, 2023).
+    """
+    while True:
+        yield from rng.permutation(ids)
+
+
 def update(net, data, ids, steps, cfg, physics, params, opt, seed):
     """One optimizer step, sharpness-aware when training.sharpness is positive.
 
     The sharpness-aware step of Foret et al. (2021) evaluates the gradient at
-    the weights moved by `sharpness` along the normalized gradient. Both
-    evaluations use the same cases and the same noise.
+    the weights moved along the normalized gradient. Both evaluations use the
+    same cases and the same noise. `sharpness` is the radius at the peak
+    learning rate. It shrinks with the learning rate, because stochastic SAM
+    with a constant radius only reaches a neighbourhood of an optimum (Si and
+    Yun, 2023).
     """
     t = cfg['training']
     device = net.area.device
@@ -94,7 +108,8 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed):
         if not torch.isfinite(norm):
             raise FloatingPointError('Nonfinite gradient before the sharpness step')
         with torch.no_grad():
-            shifts = [p.grad * (t['sharpness'] / norm.clamp_min(1e-12)) for p in moved]
+            radius = t['sharpness'] * opt.param_groups[0]['lr'] / t['lr']
+            shifts = [p.grad * (radius / norm.clamp_min(1e-12)) for p in moved]
             for p, shift in zip(moved, shifts):
                 p.add_(shift)
         gradient()
@@ -166,9 +181,10 @@ def run(args):
     global_step = 0
     for stage in t['curriculum']:
         n = stage['steps']
+        order = reshuffled(windows[n], rng)
         for step in range(1, stage['updates']+1):
             net.train()
-            ids = rng.choice(windows[n], size=t['batch'])
+            ids = np.fromiter(order, np.int64, t['batch'])
             terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step)
             decay.step()
             global_step += 1

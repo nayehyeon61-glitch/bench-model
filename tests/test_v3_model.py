@@ -19,7 +19,7 @@ from aerofno.v3.physics import Physics
 from aerofno.v3.predict import _update, trajectories
 from aerofno.v3.scores import crps
 from aerofno.v3.temporal import TimeLinear, configure, is_adapter
-from aerofno.v3.train import schedule, update, validate_config
+from aerofno.v3.train import reshuffled, schedule, update, validate_config
 
 
 def small(cfg):
@@ -177,24 +177,39 @@ def test_channel_weights_and_pooled_score():
     assert (ensemble_score(members, y, area.double(), uniform, 1., 2) < direct).all()
 
 
-def test_sharpness_step_restores_weights_and_cosine_schedule(tiny):
+def test_sharpness_radius_follows_the_learning_rate_and_weights_return(tiny):
     net, data, cfg = tiny
     params = configure(net, 'joint')
-    opt = torch.optim.SGD(params, lr=0.)
+    peak = cfg['training']['lr']
+    opt = torch.optim.SGD(params, lr=peak/2)
     before = [p.detach().clone() for p in params]
     cfg['training']['sharpness'] = .1
     calls = []
-    handle = net.register_forward_pre_hook(lambda m, args: calls.append(m.lift.weight.detach().clone()))
+    handle = net.register_forward_pre_hook(lambda m, args: calls.append([p.detach().clone() for p in params]))
     terms = update(net.train(), data, np.array([1]), 1, cfg, Physics(LEVELS), params, opt, 3)
     handle.remove()
-    assert len(calls) == 2 and (calls[0]-calls[1]).abs().max() > 0
+    assert len(calls) == 2 and all(v.isfinite() for v in terms.values())
+    moved = sum((a-b).square().sum() for a, b in zip(*calls)).sqrt()
+    # At half the peak learning rate the second gradient is taken half the radius away.
+    assert moved.item() == pytest.approx(.05, rel=1e-3)
+    # The step itself starts from the original weights.
     for p, old in zip(params, before):
-        torch.testing.assert_close(p, old, rtol=0, atol=1e-6)
-    assert all(v.isfinite() for v in terms.values())
+        step = 0 if p.grad is None else peak/2*p.grad
+        torch.testing.assert_close(p, old-step, rtol=0, atol=1e-6)
+
+
+def test_cosine_schedule_and_reshuffled_passes(tiny):
+    _, _, cfg = tiny
     cfg['training'].update(warmup=2, lr_floor=.25, curriculum=[{'steps': 1, 'updates': 6}])
     factor = schedule(cfg)
     assert [factor(0), factor(1), factor(2)] == pytest.approx([.5, 1., 1.])
     assert factor(6) == pytest.approx(.25) and factor(4) == pytest.approx(.625)
+    ids = np.arange(10, 20)
+    order = reshuffled(ids, np.random.default_rng(0))
+    passes = np.fromiter(order, np.int64, 30).reshape(3, 10)
+    # Every pass visits each start exactly once, in a new order.
+    assert all(sorted(row) == ids.tolist() for row in passes)
+    assert not (passes[0] == passes[1]).all() and not (passes[1] == passes[2]).all()
 
 
 def test_adapter_binding_and_trajectories(tiny, tmp_path):
