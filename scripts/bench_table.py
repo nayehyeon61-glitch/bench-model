@@ -5,7 +5,8 @@
         --baseline V3 --fair
 
 Every number is a mean over the issue times that the two compared scorecards
-share. The paired test is the one of aerofno.v3.scores.compare.
+share. All comparisons, also those between two runs, use the targets that the
+reference scores. The paired test is the one of aerofno.v3.scores.compare.
 """
 import argparse
 from pathlib import Path
@@ -44,29 +45,30 @@ def summary(cards, reference, field, leads):
     return "\n".join(lines)
 
 
-def pairs(cards, baseline, field, leads):
-    """Each system against one of the others, on the GenCast scorecard targets."""
+def pairs(cards, baseline, field, leads, targets):
+    """Each system against one of the others, on the variables in `targets`."""
     lines = [f"| 모형 | {baseline} 대비 CRPS 평균 차이 | 더 좋은 표적 | 유의하게 더 좋은 표적 | 유의하게 더 나쁜 표적 |",
              "|---|---|---|---|---|"]
     for name, card in cards.items():
         if name == baseline:
             continue
-        rows = [r for r in compare(card, cards[baseline], field=field) if r["lead_hours"] in leads]
+        rows = [r for r in compare(card, cards[baseline], field=field)
+                if r["lead_hours"] in leads and r["name"] in targets]
         d = digest(rows)
         lines.append(f"| {name} | {100*d['mean_relative']:+.1f}% | {100*d['better']:.0f}% | "
                      f"{100*d['significantly_better']:.0f}% | {100*d['significantly_worse']:.0f}% |")
     return "\n".join(lines)
 
 
-def by_lead(cards, other, title, field, leads):
-    """Mean relative CRPS difference from `other` at each lead, over the GenCast scorecard variables."""
+def by_lead(cards, other, title, field, leads, targets):
+    """Mean relative CRPS difference from `other` at each lead, over the variables in `targets`."""
     lines = [f"| 모형 ({title} 대비) | " + " | ".join(f"{h} h" for h in leads) + " |", "|---|" + "---|" * len(leads)]
     for name, card in cards.items():
         if card is other:
             continue
-        rows = compare(card, other, field=field)
+        rows = [r for r in compare(card, other, field=field) if r["name"] in targets]
         cells = [np.mean([r["relative"] for r in rows if r["lead_hours"] == h]) for h in leads]
-        lines.append(f"| {name} | " + " | ".join(f"{100*v:+.0f}%" for v in cells) + " |")
+        lines.append(f"| {name} | " + " | ".join(f"{100*v:+.1f}%" for v in cells) + " |")
     return "\n".join(lines)
 
 
@@ -125,10 +127,11 @@ def main():
     scored = np.isfinite(reference.crps).any((0, 1)) & headline(reference.names)
     names = reference.names[scored] if args.all_variables else [n for n in SHOWN if scored[reference.names == n].all()]
     print(summary(cards, reference, field, leads), end="\n\n")
-    print(by_lead(cards, reference, reference.label, field, leads), end="\n\n")
+    targets = set(reference.names[scored].tolist())
+    print(by_lead(cards, reference, reference.label, field, leads, targets), end="\n\n")
     if args.baseline:
-        print(pairs(cards, args.baseline, field, leads), end="\n\n")
-        print(by_lead(cards, cards[args.baseline], args.baseline, field, leads), end="\n\n")
+        print(pairs(cards, args.baseline, field, leads, targets), end="\n\n")
+        print(by_lead(cards, cards[args.baseline], args.baseline, field, leads, targets), end="\n\n")
     print(values(cards, reference, field, leads, names, reference.label), end="\n\n")
     print(calibration(cards, reference, leads, names, reference.label))
 
