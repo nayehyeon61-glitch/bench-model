@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aerofno.v3 import checkpoint  # noqa: E402
-from aerofno.v3.data import Archive, C, channels, clock  # noqa: E402
+from aerofno.v3.data import Archive, C, DT, channels, clock  # noqa: E402
 from aerofno.v3.predict import trajectories  # noqa: E402
 from aerofno.v3.reference import cases  # noqa: E402
 from aerofno.v3.scores import crps  # noqa: E402
@@ -41,14 +41,22 @@ def places(lat, lon, land, height):
 
 
 @torch.no_grad()
-def errors(net, data, issues, leads, settings):
-    """Squared error of the mean, fair CRPS and squared anomaly of the analyses, each [leads,83,H,W], case means."""
+def errors(net, data, issues, leads, settings, known=None):
+    """Squared error of the mean, fair CRPS and squared anomaly of the analyses, each [leads,83,H,W], case means.
+
+    known [H,W] in 0..1 scales the anomalies of the two analyses that start a
+    forecast. Where it is 0 the forecast starts from the climatology.
+    """
     steps = [hours // 12 for hours in leads]
     settings = dict(settings, steps=max(steps))
     error, score, spread = (torch.zeros(len(steps), C, *net.shape) for _ in range(3))
     for i in issues:
         kept = {k: [] for k in steps}
-        for _, k, fields in trajectories(net, data.batch([i], 0)[0][0], data.time[i], settings):
+        pair = data.batch([i], 0)[0][0]
+        if known is not None:
+            phase = clock(data.time[i] + np.arange(-1, 1) * DT).to(net.area)
+            pair = net.decode(net.encode(pair.to(net.area), phase) * known.to(net.area), phase).float()
+        for _, k, fields in trajectories(net, pair, data.time[i], settings):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):

@@ -78,3 +78,28 @@ def test_errors_by_place_agree_with_the_scorecard(tiny):
     torch.testing.assert_close(total, torch.as_tensor(card.mse.mean(0)[:, upper], dtype=total.dtype), rtol=1e-3, atol=1e-4)
     total = (fair*net.area).sum((-2, -1))[:, upper]*unit
     torch.testing.assert_close(total, torch.as_tensor(card.fair.mean(0)[:, upper], dtype=total.dtype), rtol=1e-3, atol=1e-4)
+
+
+def test_forecasts_with_known_surroundings_blend_analysis_and_climatology(tiny):
+    reach, errors = load('reach'), load('skill_by_place').errors
+    net, data, cfg = tiny
+    net.eval()
+    mask = np.zeros(net.shape, dtype=bool)
+    mask[1, 2] = True
+    far = reach.distance(data.lat, data.lon, mask)
+    assert far[mask] == 0 and far.max() < 6371*np.pi+1
+    # The antipode of the cell is half a circle away.
+    row, column = abs(data.lat+data.lat[1]).argmin(), (2+len(data.lon)//2) % len(data.lon)
+    np.testing.assert_allclose(far[row, column], 6371*np.pi, rtol=1e-3)
+    settings = dict(cfg['forecast'], members=3, member_batch=3)
+    whole = errors(net, data, [2], [12], settings)
+    for a, b in zip(whole, errors(net, data, [2], [12], settings, torch.ones(net.shape))):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)
+    # Without any analysis the forecast is that of the climatology, whatever the weather was.
+    nothing = errors(net, data, [2], [12], settings, torch.zeros(net.shape))[0]
+    old = data.state
+    data.state = np.array(old)
+    data.state[1:3] = data.state[1:3][:, :, :, ::-1]
+    again = errors(net, data, [2], [12], settings, torch.zeros(net.shape))[0]
+    torch.testing.assert_close(nothing, again)
+    assert not torch.allclose(nothing, whole[0])
