@@ -1,0 +1,97 @@
+"""Self-contained V3 weights, base-bound temporal adapters and Atlas import."""
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .data import _geometry
+from .model import SphereForecast
+from .temporal import is_adapter
+
+FORMAT = 'quarterfno-v3.1'
+STATS = ('background', 'scale', 'rho')
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def same_grid(net, lat, lon):
+    for axis, values in ((net.latitude, lat), (net.longitude, lon)):
+        if not np.array_equal(axis.detach().cpu().numpy(), values):
+            raise ValueError('The data and model must use exactly the same grid')
+
+
+def save(path, net, config, record, base_hash=None):
+    """Atomic replacement inside a run. A delta includes its noise calibration."""
+    state = net.state_dict()
+    kind = 'full'
+    if base_hash is not None:
+        state = {k: v for k, v in state.items() if is_adapter(k) or k.startswith('noise_')}
+        kind = 'adapter'
+    payload = dict(format=FORMAT, kind=kind, config=config, selection=record,
+                   state=state, base_sha256=base_hash)
+    path = Path(path)
+    temp = path.with_suffix('.pt.tmp')
+    torch.save(payload, temp)
+    temp.replace(path)
+
+
+def _read(path, kind):
+    obj = torch.load(path, weights_only=True, map_location='cpu')
+    if obj.get('format') != FORMAT or obj.get('kind') != kind:
+        raise ValueError(f'Expected a V3 {kind} checkpoint')
+    return obj
+
+
+def load(path, adapter=None):
+    payload = _read(path, 'full')
+    cfg, s = payload['config'], payload['state']
+    if adapter is not None:
+        patch = _read(adapter, 'adapter')
+        if patch['base_sha256'] != digest(path):
+            raise ValueError('Adapter belongs to a different base file')
+        keys = {k for k in s if is_adapter(k) or k.startswith('noise_')}
+        if keys != set(patch['state']) or cfg['architecture'] != patch['config']['architecture']:
+            raise ValueError('Incompatible adapter keys or architecture')
+        s.update(patch['state'])
+        cfg = patch['config']
+    lat, lon = s['latitude'].numpy(), s['longitude'].numpy()
+    _geometry(s['static'].numpy(), s['regions'].numpy(), lat, lon)
+    net = SphereForecast(cfg['architecture'], lat, lon, s['static'], s['regions'],
+                         {k: s[k] for k in STATS})
+    net.load_state_dict(s, strict=True)
+    return net.eval(), cfg
+
+
+@torch.no_grad()
+def from_atlas(root, arch, lat, lon):
+    """Import the original 5.625-degree Atlas backbone, with new branches gated off."""
+    root = Path(root)
+    lock = json.loads((root / 'lock.json').read_text())
+    if digest(root / 'weights.pt') != lock['hashes']['weights.pt']:
+        raise ValueError('Atlas weights do not match lock.json')
+    if any(arch[k] != v for k, v in lock['config']['architecture'].items()):
+        raise ValueError('Atlas requires matching backbone dimensions')
+    if not (np.array_equal(lat, np.arange(32)*5.625-87.1875)
+            and np.array_equal(lon, np.arange(64)*5.625)):
+        raise ValueError('Atlas transfer requires the 32x64 Atlas grid')
+    s = torch.load(root / 'weights.pt', weights_only=True, map_location='cpu')
+    regions = s['route'].reshape(32, 64, 12)
+    _geometry(s['static'].numpy(), regions.numpy(), lat, lon)
+    stats = dict(background=s['beta'], rho=s['rho'], scale=s['scale'])
+    net = SphereForecast(arch, lat, lon, s['static'], regions, stats)
+    for name, param in net.named_parameters():
+        if name.endswith('.moe_gain'):
+            param.zero_()
+        elif not is_adapter(name) and '.moe.' not in name:
+            if name not in s or param.shape != s[name].shape:
+                raise ValueError(f'Atlas parameter mismatch at {name}')
+            param.copy_(s[name])
+    return net

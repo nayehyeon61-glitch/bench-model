@@ -1,0 +1,6 @@
+numpy==2.3.5
+torch==2.8.0
+numcodecs==0.15.2
+requests==2.34.2
+urllib3==2.8.1
+pytest==9.2.0

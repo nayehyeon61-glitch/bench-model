@@ -1,0 +1,149 @@
+"""Stream calibrated trajectories and physical-unit ensemble summaries to disk."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+
+import numpy as np
+import torch
+
+from . import checkpoint
+from .data import Archive, C, DT, LEVELS, channels, clock, validate_coords
+from .noise import innovation
+
+
+def history(path, init=None):
+    if path.is_dir():
+        if init is None:
+            raise ValueError('--init required with an archive directory')
+        data = Archive(path)
+        t = np.datetime64(init)
+        i = int(data.time.searchsorted(t))
+        if not 0 < i < len(data.time) or data.time[i] != t:
+            raise ValueError('Missing issue time or previous analysis')
+        pair = data.batch([i], 0)[0][0]
+        return pair, data.time[i], data.lat, data.lon
+    if init is not None:
+        raise ValueError('A two-frame NPZ already sets the issue time')
+    with np.load(path, allow_pickle=False) as z:
+        times, lat, lon = validate_coords(z)
+        x = z['state']
+        if (len(times) != 2 or x.dtype != np.float32 or not np.isfinite(x).all()
+                or x.shape != (2, C, len(lat), len(lon))):
+            raise ValueError('Expected two consecutive float32 analyses')
+        return torch.from_numpy(x), times[1], lat, lon
+
+
+@torch.no_grad()
+def trajectories(net, pair, issue, settings):
+    """Yield (zero-based member offset, one-based step, CPU physical forecasts)."""
+    if net.training or not bool(net.noise_ready):
+        raise ValueError('Use a calibrated V3 model.pt in evaluation mode')
+    if pair.shape != (2, C, *net.shape) or pair.dtype != torch.float32:
+        raise ValueError('Expected float32 [2,83,H,W] history')
+    device = net.area.device
+    steps = settings['steps']
+    members, batch = settings['members'], settings['member_batch']
+    if not 1 <= steps <= 30 or min(members, batch) < 1:
+        raise ValueError('Expected 1..30 leads and positive member counts')
+    issue = np.datetime64(issue)
+    phase = clock(issue + np.arange(-1, steps+1)*DT).to(device)
+    hour = int(issue.astype('datetime64[h]').astype(np.int64)) % (1 << 64)
+
+    def generator(member):
+        seq = np.random.SeedSequence([settings['seed'], hour, member])
+        seed = int(seq.generate_state(1, dtype=np.uint64)[0])
+        return torch.Generator(device=device).manual_seed(seed)
+
+    first, second = pair.to(device).unbind(0)
+    for offset in range(0, members, batch):
+        n = min(batch, members-offset)
+        generators = [generator(i) for i in range(offset, offset+n)]
+        old = first.expand(n, -1, -1, -1)
+        now = second.expand(n, -1, -1, -1)
+        for k in range(1, steps+1):
+            calendar = phase[k-1:k+2].expand(n, -1, -1)
+            mu, sd, _ = net(old, now, calendar, k)
+            noise = innovation(net, generators, settings['spatial_filter'])
+            pred = net.decode(mu + sd*noise, calendar[:, 2])
+            if not torch.isfinite(pred).all():
+                raise FloatingPointError(f'Nonfinite ensemble state at {12*k} h')
+            old, now = now, pred
+            del mu, sd, noise
+            yield offset, k, now.cpu().clone() if device.type == 'cpu' else now.cpu()
+
+
+def _update(folder, offset, x, total, keep):
+    """On-disk Welford accumulation. Final spread is population standard deviation."""
+    folder.mkdir(exist_ok=True)
+    mean, m2 = (np.lib.format.open_memmap(folder / name, dtype=np.float32,
+                                          mode='r+' if offset else 'w+', shape=x.shape[1:])
+                for name in ('mean.npy', 'spread.npy'))
+    for i, value in enumerate(x, offset):
+        if keep:
+            np.save(folder / f'member_{i:03d}.npy', value, allow_pickle=False)
+        if i == 0:
+            mean[:] = value
+            m2.fill(0)
+            continue
+        for r in range(0, value.shape[1], 16):
+            sl = (slice(None), slice(r, r+16))
+            delta = value[sl]-mean[sl]
+            mean[sl] += delta/(i+1)
+            m2[sl] += delta*(value[sl]-mean[sl])
+    if offset+len(x) == total:
+        np.maximum(m2, 0, out=m2)
+        m2 /= total
+        np.sqrt(m2, out=m2)
+    mean.flush()
+    m2.flush()
+
+
+def run(args):
+    net, cfg = checkpoint.load(args.model, args.adapter)
+    pair, issue, lat, lon = history(args.input, args.init)
+    checkpoint.same_grid(net, lat, lon)
+    f = dict(cfg['forecast'])
+    for key in ('steps', 'members', 'member_batch', 'seed'):
+        value = getattr(args, key)
+        if value is not None:
+            f[key] = value
+    if not 1 <= f['steps'] <= cfg['forecast']['steps'] or min(f['member_batch'], f['members']) < 1:
+        raise ValueError('Invalid member count or horizon beyond training configuration')
+    if not net.noise_ready:
+        raise ValueError('Use model.pt with calibrated noise')
+    root = args.out
+    root.mkdir(parents=True, exist_ok=False)
+    size = C * len(lat) * len(lon) * 4 * f['steps'] * (2 + f['members']*int(args.keep_members))
+    if shutil.disk_usage(root).free < size + (1 << 20):
+        raise OSError(f'Need at least {size:,} bytes for the requested fields')
+    names, units = channels()
+    times = issue + np.arange(1, f['steps']+1)*DT
+    np.savez(root / 'coords.npz', init=issue, time=times, lat=lat, lon=lon,
+             names=names, units=units, levels=LEVELS)
+    net.to(args.device)
+    for offset, step, fields in trajectories(net, pair, issue, f):
+        _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
+    meta = dict(issue=str(issue), forecast=f, model_sha256=checkpoint.digest(args.model),
+                adapter_sha256=checkpoint.digest(args.adapter) if args.adapter else None,
+                save_members=args.keep_members, spread_ddof=0)
+    # Presence of this final file signals that all intermediate M2 files are now spreads.
+    (root / 'complete.json').write_text(json.dumps(meta, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--model', type=Path, required=True)
+    parser.add_argument('--adapter', type=Path)
+    parser.add_argument('--input', type=Path, required=True, help='Archive directory or two-frame NPZ')
+    parser.add_argument('--init', help='UTC issue time when reading an archive')
+    parser.add_argument('--out', type=Path, required=True, help='New directory')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    for name in ('steps','members','member-batch','seed'):
+        parser.add_argument('--'+name, type=int)
+    parser.add_argument('--keep-members', action='store_true')
+    run(parser.parse_args())
+
+
+if __name__ == '__main__':
+    main()

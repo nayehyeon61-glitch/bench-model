@@ -1,0 +1,67 @@
+"""Time-varying low-rank updates for 12-hour recurrent transitions."""
+from bisect import bisect_left
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def knots_in_steps(hours):
+    if (len(hours)<2 or hours[0]!=12 or hours[-1]!=360 or
+            any(type(h) is not int or h%12 for h in hours)
+            or any(a>=b for a,b in zip(hours,hours[1:]))):
+        raise ValueError("Use increasing 12 h knots covering the closed interval [12,360]")
+    return tuple(h//12 for h in hours)
+
+
+class TimeLinear(nn.Linear):
+    """W(s) = W0 + alpha/r * B(s) A. Preserve nn.Linear's original weight keys.
+
+    B(s) interpolates two adjacent forecast-horizon matrices. A is shared
+    between horizons of one layer. Lead indices are 1-based, never datetimes.
+    """
+    def __init__(self,inputs,outputs,*,rank,alpha,knot_hours,bias=True):
+        super().__init__(inputs,outputs,bias=bias)
+        if type(rank) is not int or not 1<=rank<=min(inputs,outputs) or not 0<alpha<math.inf:
+            raise ValueError("Invalid temporal rank or scale")
+        self.knots=knots_in_steps(knot_hours)
+        self.factor=float(alpha)/rank
+        self.A=nn.Parameter(torch.empty(rank,inputs))
+        self.B=nn.Parameter(torch.zeros(len(self.knots),outputs,rank))
+        nn.init.normal_(self.A,std=1/math.sqrt(inputs))
+
+    def right(self,lead):
+        if type(lead) is not int or not 1<=lead<=30:
+            raise ValueError("lead must be an integer in 1..30")
+        j=bisect_left(self.knots,lead)
+        if lead==self.knots[j]:
+            return self.B[j]
+        a,b=self.knots[j-1:j+1]
+        return torch.lerp(self.B[j-1],self.B[j],(lead-a)/(b-a))
+
+    def forward(self,x,lead):
+        base=F.linear(x,self.weight,self.bias)
+        return base+self.factor*F.linear(F.linear(x,self.A),self.right(lead))
+
+    @torch.no_grad()
+    def weight_at(self,lead):
+        """For export of one fixed lead only. Do not reuse for the whole rollout."""
+        return self.weight+self.factor*(self.right(lead)@self.A)
+
+
+def is_adapter(name):
+    return name.rsplit('.',1)[-1] in ('A','B')
+
+
+def configure(model,mode):
+    """backbone learns the new MoE before optional low-rank-only adaptation."""
+    if mode not in {'backbone','joint','lora','transfer'}:
+        raise ValueError(mode)
+    for name,p in model.named_parameters():
+        low=is_adapter(name)
+        branch='.moe.' in name or name.endswith('.moe_gain')
+        train=(mode=='joint' or (mode=='lora' and low) or
+               (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
+        p.requires_grad_(train)
+    return [p for p in model.parameters() if p.requires_grad]
