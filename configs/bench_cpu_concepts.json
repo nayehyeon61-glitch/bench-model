@@ -1,0 +1,40 @@
+{
+  "architecture": {
+    "width": 96, "degree": 10, "harmonics": 16, "modes": 12,
+    "groups": 4, "experts": 4, "top_groups": 2, "top_experts": 2,
+    "hidden": 192, "chunk": 4096, "checkpoint_stages": false,
+    "rank": 8, "alpha": 8.0, "knot_hours": [12,24,48,72,120,240,360],
+    "noise_degree": 24, "noise_lengths_km": [5000, 2500, 1250, 0], "noise_pairs": 6,
+    "propagator_degree": 20, "propagator_modes": 256, "seasonal_routing": true,
+    "concepts": [
+      "2m_temperature", "mean_sea_level_pressure", "10m_u_component_of_wind",
+      "10m_v_component_of_wind", "geopotential_500", "geopotential_700",
+      "geopotential_850", "temperature_500", "temperature_700",
+      "temperature_850", "u_component_of_wind_500", "u_component_of_wind_700",
+      "u_component_of_wind_850", "v_component_of_wind_500", "v_component_of_wind_700",
+      "v_component_of_wind_850", "specific_humidity_500", "specific_humidity_700",
+      "specific_humidity_850"
+    ],
+    "sparse": false, "loops": 1
+  },
+  "period": {"start":"2010-01-01T00","validation":"2019-01-01T00","stop":"2020-01-01T00"},
+  "training": {
+    "seed": 3321, "batch": 2, "members": 2, "fairness": 0.95,
+    "lr": 0.0005, "lr_floor": 0.1, "warmup": 100, "weight_decay": 0.005,
+    "grad_clip": 1.0, "sharpness": 0.0, "concept_teacher": 0.0, "detach_every": 2,
+    "validation_cases": 8, "validation_members": 4,
+    "normalization_frames": 1024, "climatology": "harmonic", "propagator_frames": 8192,
+    "pool_factors": [2, 4],
+    "curriculum": [
+      {"steps": 1, "updates": 900}, {"steps": 2, "updates": 200},
+      {"steps": 4, "updates": 80}, {"steps": 8, "updates": 30},
+      {"steps": 30, "updates": 4}
+    ],
+    "check_every": 100,
+    "lead_weights": {"12":1.0,"24":1.0,"48":1.0,"72":1.0,"120":1.0,"240":1.0,"360":1.0},
+    "other_lead_weight": 0.25
+  },
+  "loss_channels": "graphcast",
+  "loss": {"pooled": 0.25, "balance": 0.001, "concept": 0.25, "mass": 0.001, "water": 0.001, "energy": 0.001, "hydrostatic": 0.001},
+  "forecast": {"steps":30,"members":50,"member_batch":10,"seed":1572}
+}

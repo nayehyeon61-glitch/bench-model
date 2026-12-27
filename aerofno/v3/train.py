@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import checkpoint, propagator
+from . import checkpoint, concepts, propagator
 from .codec import fit_stats
-from .data import Archive, LEVELS, load_grid
+from .data import Archive, LEVELS, channels, load_grid
 from .model import SphereForecast
 from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
@@ -23,7 +23,7 @@ def validate_config(cfg):
     start, valid, stop = (np.datetime64(dates[k]) for k in ('start', 'validation', 'stop'))
     if not start < valid < stop:
         raise ValueError('Expected start < validation < stop')
-    if set(cfg['loss']) != {'pooled','balance','mass','water','energy','hydrostatic'}:
+    if set(cfg['loss']) != {'pooled','balance','concept','mass','water','energy','hydrostatic'}:
         raise ValueError('Incomplete or unrecognized loss configuration')
     if any(not 0 <= v < math.inf for v in cfg['loss'].values()):
         raise ValueError('Expected finite nonnegative loss weights')
@@ -31,11 +31,17 @@ def validate_config(cfg):
             and 0 < t['grad_clip'] < math.inf and 0 <= t['lr_floor'] <= 1
             and 0 <= t['fairness'] <= 1 and 0 <= t['sharpness'] < math.inf):
         raise ValueError('Invalid optimizer, fairness or sharpness settings')
+    named = a['concepts']
+    if (type(named) is not list or len(set(named)) != len(named)
+            or not set(named) <= set(channels()[0]) or not 0 <= t['concept_teacher'] <= 1):
+        raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
-    if type(a['seasonal_routing']) is not bool:
-        raise ValueError('seasonal_routing must be true or false')
+    if type(a['seasonal_routing']) is not bool or type(a['sparse']) is not bool:
+        raise ValueError('seasonal_routing and sparse must be true or false')
+    if type(a['loops']) is not int or not 1 <= a['loops'] <= 8:
+        raise ValueError('loops must be an integer in 1..8')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
                                'check_every','validation_members')] + [a['propagator_degree']]
     counts += [f[k] for k in ('steps','members','member_batch')]
@@ -137,6 +143,7 @@ def _initialize(args, cfg, data, train_ids):
                               arch['propagator_modes'], t['propagator_frames'])
 
     report = None
+    parent = None
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
@@ -157,9 +164,12 @@ def _initialize(args, cfg, data, train_ids):
         if arch['propagator_modes']:
             fitted, report = first_guess(stats)
             stats.update(fitted)
-        return SphereForecast(arch, data.lat, data.lon, static, regions, stats), report
+        net = SphereForecast(arch, data.lat, data.lon, static, regions, stats)
+    if arch['concepts'] and not args.base:
+        # A base model brings the spread of its concepts. Here the first guess is new.
+        net.concept_scale.copy_(concepts.fit_scale(net, data, train_ids, t['normalization_frames']))
     for key in ('validation','stop'):
-        if np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
+        if parent and np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
     return net, report
 

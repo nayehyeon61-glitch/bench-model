@@ -78,6 +78,12 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     data only enter the score. Detaching both histories every N steps truncates
     gradients but keeps the predicted states unchanged. N=0 backpropagates
     through the entire rollout. The same generator state reproduces the noise.
+
+    A network with a concept layer is also scored on the concepts that it
+    states, in units of the spread of each concept. With training.concept_teacher
+    above zero, training replaces that share of the concepts by their true
+    values before the later stages are told, as an intervention at inference
+    does (Espinosa Zarlenga et al., 2022). The network's own statement is scored.
     """
     training = net.training
     if training and (physics is None or not torch.is_grad_enabled()):
@@ -102,19 +108,29 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     channel = channel_weights(cfg).to(device) / net.innovation.flatten()
     weights = lead_weights(cfg, steps)
     window = t['detach_every'] or steps
+    teach = t['concept_teacher'] if training and net.named else 0.
     scores = []
     subtotal = 0.
     totals = {}
     for k, weight in enumerate(weights, 1):
         calendar = phases[:, k-1:k+2]
-        sample, balance = net(old, now, calendar, k, stream.next())
-        pred = net.decode(sample, calendar[:, 2])
         y, ps = _target(archive, ids+k, device, training)
         encoded = net.encode(y, calendar[::m, 2])
+        told = ()
+        if teach:
+            truth = net.regional(encoded)
+            # The members of one issue time are told the same true values.
+            known = torch.rand(truth.shape, generator=generator, device=device) < teach
+            told = (truth.repeat_interleave(m, 0), known.repeat_interleave(m, 0))
+        sample, balance, stated = net(old, now, calendar, k, stream.next(), *told)
+        pred = net.decode(sample, calendar[:, 2])
         grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
         score = ensemble_score(grouped, encoded, area, channel, fair).mean()
         scores.append(score.detach())
         terms = {'crps': score}
+        if stated is not None:
+            own = stated.unflatten(0, (len(ids), m)).transpose(0, 1)
+            terms['concept'] = (crps(own, net.regional(encoded), fair) / net.concept_scale).mean()
         if training:
             coarse = [ensemble_score(grouped, encoded, area, channel, fair, f).mean() for f in t['pool_factors']]
             terms.update(pooled=torch.stack(coarse).mean() if coarse else score.new_zeros(()), balance=balance)

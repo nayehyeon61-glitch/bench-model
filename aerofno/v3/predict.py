@@ -35,8 +35,13 @@ def history(path, init=None):
 
 
 @torch.no_grad()
-def trajectories(net, pair, issue, settings):
-    """Yield (zero-based member offset, one-based step, CPU physical forecasts)."""
+def trajectories(net, pair, issue, settings, intervene=None):
+    """Yield (zero-based member offset, one-based step, CPU physical forecasts).
+
+    intervene(step, stated) may return (guide, known) for the concepts that
+    the members of one batch state at that step. The step is then repeated
+    with the same noise and those concepts replaced. See aerofno.v3.concepts.
+    """
     if net.training:
         raise ValueError('Use a V3 model.pt in evaluation mode')
     if pair.shape != (2, C, *net.shape) or pair.dtype != torch.float32:
@@ -64,7 +69,10 @@ def trajectories(net, pair, issue, settings):
         now = second.expand(n, -1, -1, -1)
         for k in range(1, steps+1):
             calendar = phase[k-1:k+2].expand(n, -1, -1)
-            sample, _ = net(old, now, calendar, k, stream.next())
+            noise = stream.next()
+            sample, _, stated = net(old, now, calendar, k, noise)
+            if intervene is not None:
+                sample = net(old, now, calendar, k, noise, *intervene(k, stated))[0]
             pred = net.decode(sample, calendar[:, 2])
             if not torch.isfinite(pred).all():
                 raise FloatingPointError(f'Nonfinite ensemble state at {12*k} h')

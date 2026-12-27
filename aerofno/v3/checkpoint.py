@@ -8,10 +8,12 @@ import torch
 
 from .data import _geometry
 from .model import SphereForecast
-from .temporal import is_adapter
+from .temporal import ADDED, is_adapter
 
 FORMAT = 'quarterfno-v3.2'
 STATS = ('background', 'scale', 'rho')
+# Architecture keys that later versions added, with the value that leaves the feature out.
+LATER = dict(concepts=[], sparse=False, loops=1)
 
 
 def digest(path):
@@ -47,6 +49,7 @@ def _read(path, kind):
     obj = torch.load(path, weights_only=True, map_location='cpu')
     if obj.get('format') != FORMAT or obj.get('kind') != kind:
         raise ValueError(f'Expected a V3 {kind} checkpoint')
+    obj['config']['architecture'] = {**LATER, **obj['config']['architecture']}
     return obj
 
 
@@ -76,8 +79,9 @@ def from_atlas(root, arch, lat, lon):
 
     Atlas has no noise input and reads out a mean and a spread. The mean
     rows of its readout initialize the sample readout. The noise projections,
-    the noise memory and the projection of the first guess keep their fresh
-    initial values. A propagator is fitted afterwards by the training entry point.
+    the noise memory, the projection of the first guess and the concept layer
+    keep their fresh initial values. The training entry point then fits a
+    propagator and the spread of the concepts.
     """
     root = Path(root)
     lock = json.loads((root / 'lock.json').read_text())
@@ -93,11 +97,10 @@ def from_atlas(root, arch, lat, lon):
     _geometry(s['static'].numpy(), regions.numpy(), lat, lon)
     stats = dict(background=s['beta'], rho=s['rho'], scale=s['scale'])
     net = SphereForecast(arch, lat, lon, s['static'], regions, stats)
-    fresh = ('stir.', 'spark.', 'hint.')
     for name, param in net.named_parameters():
         if name.endswith('.moe_gain'):
             param.zero_()
-        elif not is_adapter(name) and '.moe.' not in name and not name.startswith(fresh):
+        elif not is_adapter(name) and '.moe.' not in name and not name.startswith(ADDED):
             if name not in s:
                 raise ValueError(f'Atlas parameter mismatch at {name}')
             value = s[name]

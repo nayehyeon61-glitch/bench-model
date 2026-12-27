@@ -1,16 +1,14 @@
 """Offline integration contracts. No external data or external model required."""
 import hashlib
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from torch.nn import functional as F
 
-from aerofno.v3 import checkpoint
-from aerofno.v3.codec import transform
-from aerofno.v3.data import Archive, C, DT, LEVELS, channels
+from aerofno.v3 import checkpoint, concepts
+from aerofno.v3.data import C, LEVELS
 from aerofno.v3.evaluate import score
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.noise import Stream
@@ -20,47 +18,6 @@ from aerofno.v3.predict import _update, trajectories
 from aerofno.v3.scores import crps
 from aerofno.v3.temporal import TimeLinear, configure, is_adapter
 from aerofno.v3.train import reshuffled, schedule, update, validate_config
-
-
-def small(cfg):
-    cfg['architecture'].update(width=12, degree=2, harmonics=4, modes=3, rank=2,
-                               hidden=16, groups=2, experts=2, top_groups=1, top_experts=1,
-                               noise_degree=2, noise_lengths_km=[4000, 0], noise_pairs=2,
-                               propagator_degree=2, propagator_modes=0)
-    cfg['training'].update(curriculum=[{'steps': 2, 'updates': 1}], pool_factors=[2],
-                           validation_members=3, validation_cases=2, warmup=0)
-    cfg['forecast'].update(steps=2, members=3, member_batch=2)
-    validate_config(cfg)
-    return cfg
-
-
-@pytest.fixture
-def tiny(tmp_path):
-    cfg = json.loads((Path(__file__).parents[1] / 'configs/v3.json').read_text())
-    validate_config(cfg)
-    small(cfg)
-    h, w = 4, 8
-    lat = (np.arange(h)+.5)*180/h-90
-    lon = np.arange(w)*360/w
-    times = np.datetime64('2018-01-01T00', 'h')+np.arange(6)*DT
-    names, units = channels()
-    np.savez(tmp_path/'coords.npz', time=times, names=names, units=units, levels=LEVELS,
-             lat=lat, lon=lon)
-    x = torch.zeros(6, C, h, w)
-    x[:, 0] = 290
-    x[:, 1] = 100000
-    x[:, 4] = .001
-    x[:, 5:18] = 270
-    x[:, 18:31] = .002
-    x[:, 2] = torch.arange(6)[:, None, None]*.1
-    np.save(tmp_path/'state.npy', x.numpy())
-    static = torch.zeros(6,h,w)
-    regions = torch.zeros(h,w,12)
-    regions[..., 7] = 1.
-    stats = dict(background=transform(x[:1])[0, :, :1, :1], scale=torch.ones(C,1,1),
-                 rho=torch.full((C,1,1), .91))
-    net = SphereForecast(cfg['architecture'], lat, lon, static, regions, stats)
-    return net, Archive(tmp_path), cfg
 
 
 def test_exact_knot_interpolation_and_gradient_support():
@@ -102,8 +59,8 @@ def test_members_share_the_mean_path_only_without_noise(tiny):
     pair, phase, _ = data.batch([1, 1], 0)
     old, now = pair.unbind(1)
     stream = Stream(net, 2, 1, torch.Generator().manual_seed(0))
-    quiet, _ = net.eval()(old, now, torch.cat((phase, phase[:, -1:]), 1), 1)
-    noisy, _ = net(old, now, torch.cat((phase, phase[:, -1:]), 1), 1, stream.next())
+    quiet, _, _ = net.eval()(old, now, torch.cat((phase, phase[:, -1:]), 1), 1)
+    noisy, _, _ = net(old, now, torch.cat((phase, phase[:, -1:]), 1), 1, stream.next())
     torch.testing.assert_close(quiet[0], quiet[1])
     assert (noisy[0]-noisy[1]).abs().max() > 1e-4
     assert noisy.shape == (2, C, *net.shape)
@@ -123,7 +80,8 @@ def test_two_step_recurrence_and_adapter_gradients(tiny):
     assert states[1].shape[0] == cfg['training']['members']
     # After the first step every member carries its own state.
     assert (states[1][0]-states[1][1]).abs().max() > 0
-    assert set(terms) == set(cfg['loss']) | {'crps'}
+    # This network has no concept layer, so nothing carries the weight of that term.
+    assert set(terms) == set(cfg['loss']) - {'concept'} | {'crps'}
     assert all(v.isfinite() for v in terms.values())
     assert net.lift.B.grad is not None and net.lift.B.grad.isfinite().all()
     assert net.memory.white.grad is not None and net.memory.white.grad.abs().sum() > 0
@@ -467,8 +425,9 @@ def test_training_validation_and_forecast_run_on_each_device(tiny, device):
     from aerofno.v3.train import prepare
 
     net, data, cfg = tiny
-    arch = dict(cfg['architecture'], propagator_modes=3)
-    cfg = dict(cfg, architecture=arch)
+    arch = dict(cfg['architecture'], propagator_modes=3, loops=2,
+                concepts=['geopotential_500', '10m_u_component_of_wind'])
+    cfg = dict(cfg, architecture=arch, training=dict(cfg['training'], concept_teacher=.5))
     twin = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,
                           {k: getattr(net, k) for k in checkpoint.STATS})
     twin.load_state_dict(net.state_dict(), strict=False)
@@ -479,6 +438,7 @@ def test_training_validation_and_forecast_run_on_each_device(tiny, device):
                       spread=torch.rand(C, 1, 1, generator=rng) * .4 + .1))
     with torch.no_grad():
         twin.hint.weight.normal_(std=.2, generator=rng)
+        twin.inform.weight.normal_(std=.2, generator=rng)
     target = prepare(device)
     moved = copy.deepcopy(twin).to(target)
     assert all(v.device.type == target.type for v in (*moved.buffers(), *moved.parameters()))
@@ -502,10 +462,16 @@ def test_training_validation_and_forecast_run_on_each_device(tiny, device):
     terms = update(moved, data, np.array([1]), 2, cfg, Physics(LEVELS).to(target), params, opt, 0)
     assert all(math.isfinite(float(v)) for v in terms.values())
     assert not torch.equal(moved.lift.weight, before) and moved.hint.weight.grad is not None
+    assert moved.concept.weight.grad is not None and math.isfinite(float(terms['concept']))
     score_, curve = validate(moved, data, [1, 2], 2, cfg)
     assert math.isfinite(score_) and len(curve) == 2
     fields = [y for _, _, y in trajectories(moved.eval(), data.batch([1], 0)[0][0], data.time[1], cfg['forecast'])]
     assert len(fields) == 4 and all(y.device.type == 'cpu' and y.isfinite().all() for y in fields)
+    pair = dict(cfg['forecast'], members=2, member_batch=2)
+    for order in ('spread', 'random'):
+        told = concepts.oracle(moved, data, 1, 2, .5, order)
+        guided = [y for _, _, y in trajectories(moved, data.batch([1], 0)[0][0], data.time[1], pair, told)]
+        assert len(guided) == 2 and all(y.isfinite().all() for y in guided)
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match='CUDA'):
             prepare('cuda')

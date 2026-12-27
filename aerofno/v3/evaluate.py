@@ -19,8 +19,12 @@ from .scores import Scorecard, verify
 
 
 @torch.no_grad()
-def score(net, data, issues, leads, settings, label=""):
-    """Run one ensemble per issue index and verify it at the requested leads (hours)."""
+def score(net, data, issues, leads, settings, label="", told=None):
+    """Run one ensemble per issue index and verify it at the requested leads (hours).
+
+    told(issue index) may give an intervention on the concepts for that case.
+    Only aerofno.v3.concepts uses it, for diagnosis.
+    """
     leads = np.asarray(leads, dtype=np.int64)
     if not len(leads) or (leads % 12).any() or leads.min() < 12 or len(set(leads.tolist())) != len(leads):
         raise ValueError("Leads must be distinct positive multiples of 12 h")
@@ -36,7 +40,7 @@ def score(net, data, issues, leads, settings, label=""):
     for row, i in enumerate(issues):
         pair = data.batch([i], 0)[0][0]
         kept = {int(k): [] for k in steps}
-        for _, k, fields in trajectories(net, pair, data.time[i], settings):
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):
