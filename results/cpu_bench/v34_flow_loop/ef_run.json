@@ -1,0 +1,167 @@
+{
+  "config": {
+    "architecture": {
+      "concepts": [],
+      "sparse": false,
+      "loops": 1,
+      "trunk": "dense",
+      "precision": "bf16",
+      "local_kernel": 5,
+      "local_components": 32,
+      "local_passes": 3,
+      "cell_components": 24,
+      "cell_around": 6,
+      "links": 0,
+      "places": 0,
+      "core_truncation": 63,
+      "core_step": 1200,
+      "core_drag": 86400,
+      "core_detail": 512,
+      "networks": 4,
+      "signals": 32,
+      "signs": false,
+      "eddies": 0,
+      "eddy_steps": 4,
+      "eddy_degree": 15,
+      "grain": 0,
+      "rest": 0,
+      "extra": 0,
+      "core_flow": 256,
+      "fine": true,
+      "width": 256,
+      "degree": 10,
+      "harmonics": 16,
+      "modes": 12,
+      "groups": 4,
+      "experts": 4,
+      "top_groups": 2,
+      "top_experts": 2,
+      "hidden": 1024,
+      "chunk": 4096,
+      "checkpoint_stages": false,
+      "rank": 8,
+      "alpha": 8.0,
+      "knot_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        240,
+        360
+      ],
+      "noise_degree": 24,
+      "noise_lengths_km": [
+        5000,
+        2500,
+        1250,
+        0
+      ],
+      "noise_pairs": 6,
+      "propagator_degree": 20,
+      "propagator_modes": 256,
+      "seasonal_routing": true
+    },
+    "period": {
+      "start": "2010-01-01T00",
+      "validation": "2019-01-01T00",
+      "stop": "2020-01-01T00"
+    },
+    "training": {
+      "seed": 7601,
+      "batch": 1,
+      "members": 2,
+      "fairness": 0.95,
+      "optimizer": "muon",
+      "lr": 0.0005,
+      "muon_lr": 0.01,
+      "lr_floor": 0.05,
+      "warmup": 50,
+      "weight_decay": 0.005,
+      "grad_clip": 1.0,
+      "sharpness": 0.0,
+      "concept_teacher": 0.0,
+      "detach_every": 2,
+      "validation_cases": 2,
+      "validation_members": 4,
+      "normalization_frames": 1024,
+      "climatology": "harmonic",
+      "propagator_frames": 8192,
+      "local_frames": 1643,
+      "cell_frames": 6573,
+      "detail_updates": 6000,
+      "extend_knots": true,
+      "pool_factors": [
+        2,
+        4
+      ],
+      "curriculum": [
+        {
+          "steps": 1,
+          "updates": 800,
+          "peak": 0.1
+        },
+        {
+          "steps": 2,
+          "updates": 300,
+          "peak": 0.1
+        },
+        {
+          "steps": 4,
+          "updates": 100,
+          "peak": 0.1
+        }
+      ],
+      "check_every": 10000,
+      "lead_weights": {
+        "12": 1.0,
+        "24": 1.0,
+        "48": 1.0,
+        "72": 1.0,
+        "120": 1.0,
+        "240": 1.0,
+        "360": 1.0
+      },
+      "other_lead_weight": 0.25,
+      "flow_updates": 6000
+    },
+    "loss_channels": "graphcast",
+    "loss": {
+      "pooled": 0.25,
+      "balance": 0.001,
+      "concept": 0.25,
+      "mass": 0.001,
+      "water": 0.001,
+      "energy": 0.001,
+      "hydrostatic": 0.001
+    },
+    "forecast": {
+      "steps": 30,
+      "members": 50,
+      "member_batch": 10,
+      "seed": 1572
+    }
+  },
+  "mode": "joint",
+  "source": "/home/user/work/runs/r27/ef/base.pt",
+  "sha256": "31378f9ed3a1fce36d5571f565e5c11016d3324e844fb31cd26ac81113d4dd37",
+  "shape": [
+    32,
+    64
+  ],
+  "trainable": 20422372,
+  "total": 22808109,
+  "surface_mask": false,
+  "focus": null,
+  "propagator": null,
+  "local": null,
+  "cells": null,
+  "detail": null,
+  "flow": null,
+  "device": "cpu",
+  "accelerator": null,
+  "validation_inits": [
+    "2019-01-01T12",
+    "2019-12-16T12"
+  ]
+}

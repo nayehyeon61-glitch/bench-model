@@ -1,0 +1,183 @@
+{
+ "cycles": {
+  "div": {
+   "units_before": [
+    1024,
+    1024,
+    1024,
+    1024
+   ],
+   "units_after": [
+    1516,
+    1493,
+    1566,
+    1569
+   ],
+   "divided": [
+    492,
+    469,
+    542,
+    545
+   ],
+   "died": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "negative": [
+    0.626,
+    0.575,
+    0.622,
+    0.707
+   ],
+   "loss": 0.22381,
+   "step": 0.03,
+   "tried": [
+    {
+     "step": 0.01,
+     "loss": 0.223455,
+     "predicted": -0.000427
+    },
+    {
+     "step": 0.02,
+     "loss": 0.222646,
+     "predicted": -0.00171
+    },
+    {
+     "step": 0.03,
+     "loss": 0.222018,
+     "predicted": -0.003847
+    },
+    {
+     "step": 0.04,
+     "loss": 0.222415,
+     "predicted": -0.00684
+    },
+    {
+     "step": 0.06,
+     "loss": 0.228669,
+     "predicted": -0.015389
+    },
+    {
+     "step": 0.08,
+     "loss": 0.241354,
+     "predicted": -0.027358
+    }
+   ]
+  },
+  "both": {
+   "units_before": [
+    1024,
+    1024,
+    1024,
+    1024
+   ],
+   "units_after": [
+    1565,
+    1449,
+    1597,
+    1533
+   ],
+   "divided": [
+    541,
+    425,
+    573,
+    509
+   ],
+   "died": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "negative": [
+    0.894,
+    0.691,
+    0.804,
+    0.847
+   ],
+   "loss": 0.22381,
+   "step": 0.03,
+   "tried": [
+    {
+     "step": 0.01,
+     "loss": 0.223311,
+     "predicted": -0.000578
+    },
+    {
+     "step": 0.02,
+     "loss": 0.222325,
+     "predicted": -0.002312
+    },
+    {
+     "step": 0.03,
+     "loss": 0.222113,
+     "predicted": -0.005203
+    },
+    {
+     "step": 0.04,
+     "loss": 0.224105,
+     "predicted": -0.00925
+    },
+    {
+     "step": 0.06,
+     "loss": 0.236305,
+     "predicted": -0.020812
+    },
+    {
+     "step": 0.08,
+     "loss": 0.253363,
+     "predicted": -0.037
+    }
+   ]
+  }
+ },
+ "judged_2019": {
+  "note": "12 h forecasts from 243 issue times of 2019, 8 members, mean over the 19 variables of the scorecard. Percentages are against the common start, one network of round 5 (spread over error 0.81). noise_free_rmse: the forecast without noise. ensemble_mean_rmse: the mean of an infinite ensemble. fair_crps_standard_error: paired over the cases.",
+  "arms": {
+   "more": {
+    "noise_free_rmse_percent": -0.82,
+    "ensemble_mean_rmse_percent": -0.4,
+    "fair_crps_percent": 0.39,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.77
+   },
+   "div": {
+    "noise_free_rmse_percent": -0.85,
+    "ensemble_mean_rmse_percent": -0.39,
+    "fair_crps_percent": 0.24,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.79
+   },
+   "gen": {
+    "noise_free_rmse_percent": -0.68,
+    "ensemble_mean_rmse_percent": -0.37,
+    "fair_crps_percent": 0.29,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.78
+   },
+   "both": {
+    "noise_free_rmse_percent": -0.79,
+    "ensemble_mean_rmse_percent": -0.33,
+    "fair_crps_percent": 0.23,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.79
+   },
+   "signs": {
+    "noise_free_rmse_percent": -0.82,
+    "ensemble_mean_rmse_percent": -0.4,
+    "fair_crps_percent": 0.23,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.78
+   },
+   "eddy": {
+    "noise_free_rmse_percent": -0.81,
+    "ensemble_mean_rmse_percent": -0.5,
+    "fair_crps_percent": 0.08,
+    "fair_crps_standard_error": 0.03,
+    "spread_over_error": 0.8
+   }
+  }
+ }
+}
