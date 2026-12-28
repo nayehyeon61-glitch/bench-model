@@ -193,18 +193,28 @@ class Generator(nn.Module):
     a code per hidden unit. With units that divide (aerofno.v3.growth) it is
     also the gate of a mixture of experts that grows (Waterhouse and Robinson,
     1995): two daughters with opposite receptors share the globe between them.
+
+    With `signs` it also reads that many signs of the processes that make
+    turbulence (aerofno.v3.turbulence). Their weights start at zero.
     """
 
-    def __init__(self, width, signals, linear_factory):
+    def __init__(self, width, signals, linear_factory, signs=0):
         super().__init__()
         self.norm = nn.LayerNorm(width)
         self.hear = linear_factory(width, 2 * signals)
         self.tell = linear_factory(2 * signals, signals)
         # Signals of one size, like the normalized inputs of the units.
         self.even = nn.LayerNorm(signals, elementwise_affine=False)
+        self.sense = None
+        if signs:
+            self.sense = nn.Linear(signs, 2 * signals, bias=False)
+            nn.init.zeros_(self.sense.weight)
 
-    def forward(self, h, lead):
-        return self.even(self.tell(F.silu(self.hear(self.norm(h), lead)), lead))
+    def forward(self, h, lead, signs=None):
+        heard = self.hear(self.norm(h), lead)
+        if signs is not None:
+            heard = heard + self.sense(signs)
+        return self.even(self.tell(F.silu(heard), lead))
 
 
 class Modulation(nn.Module):

@@ -33,6 +33,12 @@ differentiate:
 
 With --divide the controller lets the units of every clone divide before it
 trains the clone, each by the signals from its own part of the globe.
+
+A network can also get parts that it lacks. They stay silent until they are
+trained: --signals 32 adds the Generator, --signs lets it read how active the
+processes are that make turbulence, and --eddies 48 carries the scales that
+live shorter than a day through short steps (aerofno.v3.turbulence). Which
+scales these are and how short the steps must be is measured first.
 """
 import argparse
 import json
@@ -43,11 +49,13 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from . import checkpoint
+from . import checkpoint, turbulence
 from .data import Archive, LEVELS
 from .objective import channel_weights, ensemble_score, rollout
 from .physics import Physics
 
+# What may differ between networks around one first guess, and can be given to a trained one.
+LATER = ('hidden', 'signals', 'signs', 'eddies', 'eddy_steps', 'eddy_degree')
 STEPS = (.01, .02, .03, .04, .06, .08)  # of the daughters, in units of the root mean square length of the genomes
 
 
@@ -126,13 +134,21 @@ def strip(net):
     return descend(net, [tuple(v[u] for v in unchanged(layer)) for layer, u in zip(wide(net), used)])
 
 
-def equip(net, signals):
-    """The same network with a Generator that sends the given number of signals. The units do not react yet."""
-    made = checkpoint.like(net, dict(net.arch, signals=signals))
+def equip(net, **parts):
+    """The same network with parts that it lacks. None of them changes its forecast before it is trained.
+
+    signals=K gives it a Generator that sends K signals, signs=True lets the
+    Generator read the signs of turbulence, and eddies=C carries the small
+    scales in C channels through short steps, whose number and smallest
+    scales are eddy_steps and eddy_degree.
+    """
+    if any(net.arch[k] for k in ('signals', 'signs', 'eddies') if k in parts):
+        raise ValueError('The network has such a part already')
+    made = checkpoint.like(net, dict(net.arch, **parts))
     keys = made.load_state_dict(net.state_dict(), strict=False)
-    new = [k for k in keys.missing_keys if not (k.startswith('generator.') or '.wide.receptors.' in k)]
-    if net.arch['signals'] or new or keys.unexpected_keys:
-        raise ValueError('The network has a Generator already')
+    new = [k for k in keys.missing_keys if not (k.startswith(('generator.', 'eddies.')) or '.wide.receptors.' in k)]
+    if new or keys.unexpected_keys:
+        raise ValueError('Only a Generator, its signs and the eddies can be added')
     return made.to(net.area.device).train(net.training)
 
 
@@ -356,23 +372,35 @@ def cycle(net, archive, ids, cfg, divide, limit=None, focus=None, tokens=512):
 
 
 def run(args):
-    if (min(args.cases, args.tokens) < 1 or min(args.divide, args.signals) < 0 or not args.divide + args.signals
+    if (min(args.cases, args.tokens) < 1 or min(args.divide, args.signals, args.eddies) < 0
+            or not (args.divide or args.signals or args.signs or args.eddies)
             or (args.limit is not None and args.limit < 1)):
         raise ValueError('Expected positive counts, and something to do')
     net, old = checkpoint.load(args.base)
     recipe = json.loads(args.config.read_text()) if args.config else old
-    free = dict(hidden=0, signals=0)
+    free = dict.fromkeys(LATER)
     if {**recipe['architecture'], **free} != {**net.arch, **free}:
         raise ValueError('The configuration must have the architecture of the base model')
     data = Archive(args.data)
     checkpoint.same_grid(net, data.lat, data.lon)
     made, report = net.to(args.device), {}
+    ids, parts = listeners(data, old['period'], args.cases), {}
     if args.signals:
+        parts['signals'] = args.signals
+    if args.signs:
+        parts['signs'] = True
+    if args.eddies:
+        # How long every scale lives decides which of them take short steps, and how short.
+        hours = turbulence.lifetimes(made, data, ids)
+        parts.update(eddies=args.eddies, **turbulence.division(hours))
+        report['lifetimes'] = [round(float(v), 1) for v in hours]
+    if parts:
         torch.manual_seed(recipe['training']['seed'])
-        made = equip(made, args.signals)
+        made = equip(made, **parts)
+        report['parts'] = parts
     if args.divide:
-        made, report = cycle(made, data, listeners(data, old['period'], args.cases), recipe,
-                             args.divide, args.limit, tokens=args.tokens)
+        made, grown = cycle(made, data, ids, recipe, args.divide, args.limit, tokens=args.tokens)
+        report.update(grown)
     args.out.mkdir(parents=True, exist_ok=False)
     checkpoint.save(args.out / 'model.pt', made, dict(old, architecture=made.arch), dict(growth=report))
     (args.out / 'config.json').write_text(json.dumps(dict(recipe, architecture=made.arch), indent=2))
@@ -388,6 +416,10 @@ def main():
     parser.add_argument('--divide', type=int, default=0, help='The largest number of units that divide')
     parser.add_argument('--signals', type=int, default=0,
                         help='First give the network a Generator with this many signals, 32 for example')
+    parser.add_argument('--signs', action='store_true',
+                        help='Let the Generator read how active the processes are that make turbulence')
+    parser.add_argument('--eddies', type=int, default=0,
+                        help='Carry the small scales in this many channels, 48 for example, through short steps')
     parser.add_argument('--limit', type=int, help='The number of units above which others die. Default: none dies')
     parser.add_argument('--cases', type=int, default=256, help='Training starts to listen to')
     parser.add_argument('--tokens', type=int, default=512, help='Cells per start that stand for the globe')

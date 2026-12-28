@@ -37,11 +37,12 @@ def validate_config(cfg):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
                        (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
-                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail'), (a, 'signals')):
+                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail'), (a, 'signals'), (a, 'eddies'),
+                       (a, 'eddy_degree')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
-    if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], t['extend_knots'])):
-        raise ValueError('seasonal_routing, sparse and extend_knots must be true or false')
+    if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], a['signs'], t['extend_knots'])):
+        raise ValueError('seasonal_routing, sparse, signs and extend_knots must be true or false')
     if a['trunk'] not in ('routed', 'dense') or a['precision'] not in ('float32', 'bf16'):
         raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
     hidden = a['hidden'] if isinstance(a['hidden'], list) else [a['hidden']]
@@ -53,7 +54,7 @@ def validate_config(cfg):
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
                              'local_frames','cell_frames','detail_updates','check_every',
                              'validation_members')]
-    counts += [a['propagator_degree'], a['local_passes'], a['cell_around'], a['core_step']]
+    counts += [a['propagator_degree'], a['local_passes'], a['cell_around'], a['core_step'], a['eddy_steps']]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
     counts += [v['members'] for v in t['curriculum'] if 'members' in v]

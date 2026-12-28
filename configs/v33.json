@@ -7,7 +7,8 @@
     "noise_degree": 24, "noise_lengths_km": [5000, 2500, 1250, 0], "noise_pairs": 6,
     "propagator_degree": 20, "propagator_modes": 256, "seasonal_routing": true,
     "concepts": [], "sparse": false, "loops": 1, "trunk": "dense", "precision": "bf16", "local_kernel": 5, "local_components": 32, "local_passes": 3,
-    "cell_components": 24, "cell_around": 6, "links": 0, "places": 0, "core_truncation": 31, "core_step": 1800, "core_drag": 0, "core_detail": 0, "networks": 1, "signals": 0
+    "cell_components": 24, "cell_around": 6, "links": 0, "places": 0, "core_truncation": 31, "core_step": 1800, "core_drag": 0, "core_detail": 0, "networks": 1, "signals": 0,
+    "signs": false, "eddies": 0, "eddy_steps": 4, "eddy_degree": 15
   },
   "period": {"start":"2010-01-01T00","validation":"2019-01-01T00","stop":"2020-01-01T00"},
   "training": {

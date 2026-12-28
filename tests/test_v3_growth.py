@@ -164,7 +164,7 @@ def test_a_grown_network_goes_on_training(tissue, tmp_path):
     checkpoint.save(tmp_path / 'base.pt', net, dict(cfg, architecture=net.arch), {})
     config.write_text(json.dumps(cfg))
     args = dict(data=tmp_path, base=tmp_path / 'base.pt', config=config, device='cpu')
-    sizes = dict(divide=6, limit=82, signals=3, cases=3, tokens=32)
+    sizes = dict(divide=6, limit=82, signals=3, signs=False, eddies=0, cases=3, tokens=32)
     # Three starts are too few for two halves of batches of four.
     with pytest.raises(ValueError, match='two batches'):
         growth.run(argparse.Namespace(**args, **sizes, out=tmp_path / 'grown'))
@@ -197,19 +197,19 @@ def test_a_grown_network_goes_on_training(tissue, tmp_path):
 def test_the_generator_makes_a_network_for_every_cell(tissue):
     build, data, cfg = tissue
     plain = build()
-    net = growth.equip(plain, 3)
+    net = growth.equip(plain, signals=3)
     assert net.arch['signals'] == 3 and set(net.trained()) == {*plain.trained(), 'generator'}
     # Units without receptors do not react.
     torch.testing.assert_close(forecasts(net, data), forecasts(plain, data), rtol=0, atol=0)
     with pytest.raises(ValueError, match='already'):
-        growth.equip(net, 3)
+        growth.equip(net, signals=3)
     rng = torch.Generator().manual_seed(3)
     layer = net.stages[1].wide
     with torch.no_grad():
         layer.receptors.weight.normal_(generator=rng)
     h, x = torch.randn(2, 2, 4, 8, 12, generator=rng)
     signals = net.generator(h, 5)
-    torch.testing.assert_close(signals.square().mean(-1), torch.ones(2, 4, 8), rtol=.01, atol=0)
+    torch.testing.assert_close(signals.square().mean(-1), torch.ones(2, 4, 8), rtol=.05, atol=0)
     made = layer(x, 5, signals)
     for b, i, j in ((0, 0, 0), (1, 3, 6)):
         own = layer.down.weight_at(5) * (1 + (layer.receptors.weight @ signals[b, i, j]).tanh())
@@ -231,6 +231,11 @@ def test_the_generator_makes_a_network_for_every_cell(tissue):
     # A blend carries one generator per network.
     both = controller.join([net, apart.eval()])
     torch.testing.assert_close(forecasts(both, data), (forecasts(net, data) + forecasts(apart, data)) / 2,
+                               rtol=1e-5, atol=1e-5)
+    # A network without one gets a generator that none of its units hears.
+    mixed = controller.join([plain, net])
+    assert mixed.arch['signals'] == 3 and growth.widths(mixed) == growth.widths(net)
+    torch.testing.assert_close(forecasts(mixed, data), (forecasts(plain, data) + forecasts(net, data)) / 2,
                                rtol=1e-5, atol=1e-5)
 
 

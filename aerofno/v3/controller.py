@@ -72,17 +72,35 @@ def build(net, chosen, share=None):
 
 
 def matched(nets):
-    """All networks of several models one by one, with idle units that make every one as wide as the widest."""
+    """All networks of several models one by one, in one shape.
+
+    Idle units make every one as wide as the widest. Those without a
+    Generator, its signs or the eddies of the others get such parts, which
+    have no effect yet.
+    """
     single = [build(net, [layers]) for net in nets for layers in sets(net)]
+    parts = {}
+    for name in ('signals', 'signs', 'eddies'):
+        having = next((net.arch for net in single if net.arch[name]), None)
+        if having is not None:
+            keys = [k for k in having if k == name or name == 'eddies' and k.startswith('eddy_')]
+            parts[name] = {k: having[k] for k in keys}
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        for i, net in enumerate(single):
+            lacking = [v for name, v in parts.items() if not net.arch[name]]
+            if lacking:
+                single[i] = growth.equip(net, **{k: v for some in lacking for k, v in some.items()})
     sizes = [max(v) for v in zip(*(growth.widths(net) for net in single))]
     return [growth.pad(net, sizes) for net in single]
 
 
 def join(nets):
     """One model with all networks of several models, in equal parts. They must share the first guess."""
-    if any(net.arch['hidden'] != nets[0].arch['hidden'] for net in nets):
-        nets = matched(nets)
     first = nets[0]
+    if any(net.arch[k] != first.arch[k] for net in nets for k in growth.LATER):
+        nets = matched(nets)
+        first = nets[0]
     names = first.trained()
     guess = {k: v for k, v in first.state_dict().items() if k.split('.')[0] not in names and not k.startswith(SHARED)}
     for other in nets[1:]:

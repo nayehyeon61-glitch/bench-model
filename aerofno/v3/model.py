@@ -21,6 +21,7 @@ from .noise import Memory, SphereNoise
 from .propagator import Propagator
 from .scales import FineCore, make_core
 from .temporal import TimeLinear
+from .turbulence import Eddies, Signs
 
 
 class Stage(nn.Module):
@@ -139,7 +140,13 @@ class SphereForecast(nn.Module):
 
     With `signals` above zero a small Generator chooses for every cell of the
     globe, from the weather, the place, the season and the noise there, how
-    loud every hidden unit of the dense trunk is.
+    loud every hidden unit of the dense trunk is. With `signs` it also reads how
+    active the processes are that make turbulence, at the start and in the
+    first guess of the end.
+
+    With `eddies` above zero that many channels carry the small scales of the
+    latent field, those beyond total wavenumber `eddy_degree`, through the 12
+    hours in `eddy_steps` short steps, between stages B and C.
 
     With `networks` above one there are that many sets of trained layers
     around one first guess. The forecast blends what they add to it. `share`
@@ -290,11 +297,19 @@ class SphereForecast(nn.Module):
                 raise ValueError('core_detail estimates what a core beyond the grid starts from: raise core_truncation')
             self.core.read_finer(halves(lat),2*w)
             self.detail=Detail(lat,w,cfg['core_detail']).requires_grad_(False)
-        self.generator=None
+        self.generator=self.signs=self.eddies=None
+        if cfg['signs']:
+            if not cfg['signals']:
+                raise ValueError('The signs of turbulence speak to the Generator: set signals')
+            self.signs=Signs(lat,w,RELIEF*self.static[5])
         if cfg['signals']:
             if not self.stages[0].dense:
                 raise ValueError("signals reach the hidden units of the 'dense' trunk")
-            self.generator=Generator(d,cfg['signals'],linear)
+            self.generator=Generator(d,cfg['signals'],linear,2*len(Signs.NAMES) if cfg['signs'] else 0)
+        if cfg['eddies']:
+            if self.loops>1:
+                raise ValueError('The eddies are carried between the stages B and C, which must run once')
+            self.eddies=Eddies(lat,lon,d,cfg['eddies'],cfg['eddy_steps'],cfg['eddy_degree'],self.poles,linear)
         self.twins=nn.ModuleList()
         if type(cfg['networks']) is not int or cfg['networks']<1 or (cfg['networks']>1 and self.named):
             raise ValueError('networks must be a positive integer, and one of them with a concept layer')
@@ -509,6 +524,12 @@ class SphereForecast(nn.Module):
             with half(enabled=False):
                 outlook=self.outlook(now,calendar,ahead)
                 first,change,delta=self._guess(old,now,calendar,x,dx,outlook)
+                expected=signs=None
+                if self.signs is not None or self.eddies is not None:
+                    with torch.no_grad():
+                        expected=self.decode(first,calendar[:,2])
+                        if self.signs is not None:
+                            signs=torch.cat((self.signs(now),self.signs(expected)),1).permute(0,2,3,1)
             # Annual and semiannual phase of the valid time, for the routers or the modulation only.
             season=calendar[:,2,1:5] if self.seasonal else None
             balance=0.
@@ -520,7 +541,7 @@ class SphereForecast(nn.Module):
                     h=h+part.advice(gap.permute(0,2,3,1),lead)
                 if noise is not None:
                     h=h+part.stir(noise,lead)
-                signals=part.generator(h,lead) if self.generator is not None else None
+                signals=part.generator(h,lead,signs) if self.generator is not None else None
                 h,loss_a=self._stage(part,0,h,lead,season,noise,signals)
                 with half(enabled=False):
                     waves=part.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
@@ -547,6 +568,8 @@ class SphereForecast(nn.Module):
                             delta=(advected-current[:,5:])/self.scale[5:]
                         moved=.32*part.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
                     h=h+moved
+                    if self.eddies is not None:
+                        h=h+part.eddies(h,now,expected,calendar[:,1],lead)
                     h,loss=self._stage(part,2,h,lead,season,noise,signals)
                     loss_c=loss_c+loss if turn else loss
                 if self.loops>1:
