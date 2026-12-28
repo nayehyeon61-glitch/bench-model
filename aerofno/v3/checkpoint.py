@@ -15,7 +15,7 @@ STATS = ('background', 'scale', 'rho')
 # Architecture keys that later versions added, with the value that leaves the feature out.
 LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='float32', local_kernel=0,
              local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
-             places=0, core_truncation=0, core_step=1800)
+             places=0, core_truncation=0, core_step=1800, core_drag=0, core_detail=0, networks=1)
 
 
 def digest(path):
@@ -70,25 +70,26 @@ def load(path, adapter=None):
     lat, lon = s['latitude'].numpy(), s['longitude'].numpy()
     _geometry(s['static'].numpy(), s['regions'].numpy(), lat, lon)
     net = SphereForecast(cfg['architecture'], lat, lon, s['static'], s['regions'],
-                         {k: s[k] for k in STATS})
+                         {k: s[k] for k in STATS}, s.get('relief'))
     net.load_state_dict(s, strict=True)
     return net.eval(), cfg
 
 
-def with_core(net, arch):
-    """A network that was trained without a dynamical core, in an architecture that has one.
+def with_core(net, arch, relief=None):
+    """A trained network in an architecture with another dynamical core, or with its first one.
 
-    Its weights stay. The regressions of the first guess, which now read the
-    core, start at zero and must be fitted again.
+    Its weights stay. The regressions of the first guess read the core and
+    must be fitted again, unless only the estimate of its fine part is new.
     """
-    core = ('core_truncation', 'core_step')
-    if net.core is not None or not arch['core_truncation'] or any(
-            arch[k] != v for k, v in net.arch.items() if k not in core):
+    core = ('core_truncation', 'core_step', 'core_drag', 'core_detail')
+    if not arch['core_truncation'] or any(arch[k] != v for k, v in net.arch.items() if k not in core):
         raise ValueError('Base and new architecture differ')
     grown = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,
-                           {k: getattr(net, k) for k in STATS})
+                           {k: getattr(net, k) for k in STATS}, relief)
     state = grown.state_dict()
-    state.update({k: v for k, v in net.state_dict().items() if v.shape == state[k].shape})
+    # Without a core before, the regressions have other shapes and start at zero.
+    state.update({k: v for k, v in net.state_dict().items()
+                  if k in state and k != 'relief' and v.shape == state[k].shape})
     grown.load_state_dict(state, strict=True)
     return grown
 

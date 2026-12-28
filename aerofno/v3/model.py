@@ -1,4 +1,5 @@
 """QuarterFNO V3: four spherical/transport stages with hierarchical local experts."""
+from copy import deepcopy
 from functools import partial
 
 import numpy as np
@@ -12,12 +13,13 @@ from ..quarter import RingKernel, algebraic, symmetric
 from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, RELIEF, _axes, channels
-from .dynamics import Core
+from .detail import Detail, halves
 from .experts import HierarchicalMoE, Modulation, WideLayer
 from .links import Links, blocks
 from .local import LocalPropagator, geocyclic
 from .noise import Memory, SphereNoise
 from .propagator import Propagator
+from .scales import FineCore, make_core
 from .temporal import TimeLinear
 
 
@@ -88,6 +90,14 @@ class Stage(nn.Module):
         return shared+self.moe_gain.tanh()*residual,aux
 
 
+class Twin(nn.Module):
+    """A further set of the trained layers of a network, which starts as a copy of them."""
+    def __init__(self,net):
+        super().__init__()
+        for name in net.trained():
+            setattr(self,name,deepcopy(getattr(net,name)))
+
+
 class SphereForecast(nn.Module):
     """One stochastic transition from two physical states, conditioned on the lead.
 
@@ -124,8 +134,13 @@ class SphereForecast(nn.Module):
     state that entered the first pass and the state that left the previous
     one, each with its own RMS normalization, in equal parts. The concepts are
     stated in the last pass.
+
+    With `networks` above one there are that many sets of trained layers
+    around one first guess. The forecast blends what they add to it. `share`
+    holds the part of each of them, per variable and cell. Together the parts
+    are one everywhere. aerofno.v3.controller makes such models.
     """
-    def __init__(self,cfg,lat,lon,static,regions,stats):
+    def __init__(self,cfg,lat,lon,static,regions,stats,relief=None):
         super().__init__()
         lat,lon=_axes(lat,lon)
         h,w=self.shape=(len(lat),len(lon))
@@ -164,7 +179,8 @@ class SphereForecast(nn.Module):
         self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
                              .expand(h,w).contiguous(),persistent=False)
         self.seasonal=cfg['seasonal_routing']
-        self.guess=self.local=self.cells=self.core=None
+        self.guess=self.local=self.cells=self.core=self.detail=None
+        self.register_buffer('relief',None)
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
         self.field=SphereNoise(lat,w,cfg['noise_degree'],cfg['noise_lengths_km'])
@@ -256,11 +272,29 @@ class SphereForecast(nn.Module):
         if cfg['core_truncation']:
             if self.local is None:
                 raise ValueError('The core enters through the local first guess: set local_components')
-            self.core=Core(lat,w,RELIEF*self.static[5],cfg['core_truncation'],cfg['core_step'])
+            self.core=make_core(cfg,lat,w,RELIEF*self.static[5],relief)
+            if isinstance(self.core,FineCore) and relief is not None:
+                self.relief=self.core.relief.clone()
             # Mean error of the core at every cell over the year and at 00 and 12 UTC, in encoded units.
             self.register_buffer('drift',torch.zeros(8,C*h*w))
             self.advice=linear(C,d,bias=False)
             nn.init.zeros_(self.advice.weight)
+        if cfg['core_detail']:
+            if not isinstance(self.core,FineCore):
+                raise ValueError('core_detail estimates what a core beyond the grid starts from: raise core_truncation')
+            self.core.read_finer(halves(lat),2*w)
+            self.detail=Detail(lat,w,cfg['core_detail']).requires_grad_(False)
+        self.twins=nn.ModuleList()
+        if type(cfg['networks']) is not int or cfg['networks']<1 or (cfg['networks']>1 and self.named):
+            raise ValueError('networks must be a positive integer, and one of them with a concept layer')
+        if cfg['networks']>1:
+            self.twins.extend([Twin(self) for _ in range(cfg['networks']-1)])
+            self.register_buffer('share',torch.full((cfg['networks'],C,h,w),1/cfg['networks']))
+
+    def trained(self):
+        """Names of the submodules that every network of a blend has for itself. They share the memory of the noise."""
+        return [name for name,part in self.named_children()
+                if name not in ('memory','twins','detail') and next(part.parameters(),None) is not None]
 
     @torch.no_grad()
     def install(self,fitted):
@@ -320,6 +354,15 @@ class SphereForecast(nn.Module):
         ahead=archive.stored_outlook(ids)
         return None if ahead is None else ahead.to(self.area.device)
 
+    @torch.no_grad()
+    def run_core(self,now,season):
+        """Physical forecast of the core from the state now, whose calendar terms are season.
+
+        Of the scales inside the cells it knows what the detail module estimates, if there is one.
+        """
+        start=None if self.detail is None else self.detail.start(self.core,now,self.encode(now,season),season)
+        return self.core(now,start)
+
     def outlook(self,now,calendar,ahead=None):
         """Encoded forecast of the core less its mean error, or None without a core.
 
@@ -329,7 +372,7 @@ class SphereForecast(nn.Module):
         if self.core is None:
             return None
         with torch.no_grad():
-            ahead=self.core(now) if ahead is None else ahead
+            ahead=self.run_core(now,calendar[:,1]) if ahead is None else ahead
             return self.encode(ahead,calendar[:,2])-(calendar[:,2]@self.drift).view_as(now)
 
     def _local_inputs(self,old,now,calendar,x,dx,guess,outlook=None):
@@ -399,12 +442,12 @@ class SphereForecast(nn.Module):
         x=torch.cat((bottom,x,top),2)
         return layer(torch.cat((x[...,-1:],x,x[...,:1]),3)).permute(0,2,3,1)
 
-    def _stage(self,i,h,lead,season,noise):
+    def _stage(self,part,i,h,lead,season,noise):
         globe=(self.block_pool,self.block_distance) if self.arch['links'] else None
         args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe)
         if self.use_checkpoint and self.training and torch.is_grad_enabled():
-            return checkpoint(self.stages[i],*args,use_reentrant=False)
-        return self.stages[i](*args)
+            return checkpoint(part.stages[i],*args,use_reentrant=False)
+        return part.stages[i](*args)
 
     def forward(self,old,now,calendar,lead,noise=None,guide=None,known=None,ahead=None):
         """Return the encoded sample [B,83,H,W], the expert balance loss and the concepts.
@@ -428,6 +471,19 @@ class SphereForecast(nn.Module):
         if guide is not None and not (guide.shape==known.shape==(len(now),12,len(self.named))
                                       and known.dtype==torch.bool):
             raise ValueError('Expected guide and boolean known of shape [B,12,concepts]')
+        first,added,loss,stated=self._run(old,now,calendar,lead,noise,guide,known,ahead)
+        blend=added[0] if len(added)==1 else sum(part*delta for part,delta in zip(self.share,added))
+        return first+self.prior*blend,loss,stated
+
+    def separate(self,old,now,calendar,lead,noise=None,ahead=None):
+        """The forecast of every network by itself [networks,B,83,H,W]."""
+        if noise is not None:
+            noise=noise.permute(0,2,3,1)
+        first,added,_,_=self._run(old,now,calendar,lead,noise,None,None,ahead)
+        return first+self.prior*torch.stack(added)
+
+    def _run(self,old,now,calendar,lead,noise,guide,known,ahead):
+        """The first guess, what every network adds to it in units of `prior`, the balance loss and the concepts."""
         current=transform(now)
         x=(current-self.climate(calendar[:,1]))/self.scale
         dx=x-self.encode(old,calendar[:,0])
@@ -435,56 +491,62 @@ class SphereForecast(nn.Module):
                         calendar[:,2,:,None,None].expand(-1,-1,*self.shape)),1)
         z=torch.cat((x.clamp(-6,6),dx.clamp(-5,5),meta),1)
         half=partial(torch.autocast,now.device.type,dtype=torch.bfloat16)
+        networks=(self,*self.twins)
+        added=[]
         with half(enabled=self.half):
-            h=self.lift(z.permute(0,2,3,1),lead).float()
+            lifted=[part.lift(z.permute(0,2,3,1),lead).float() for part in networks]
             with half(enabled=False):
                 outlook=self.outlook(now,calendar,ahead)
                 first,change,delta=self._guess(old,now,calendar,x,dx,outlook)
-            if change is not None:
-                h=h+self.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
-            if outlook is not None:
-                gap=((outlook-first).detach()/self.prior).clamp(-5,5)
-                h=h+self.advice(gap.permute(0,2,3,1),lead)
-            if noise is not None:
-                h=h+self.stir(noise,lead)
             # Annual and semiannual phase of the valid time, for the routers or the modulation only.
             season=calendar[:,2,1:5] if self.seasonal else None
-            h,loss_a=self._stage(0,h,lead,season,noise)
-            with half(enabled=False):
-                waves=self.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
-            h=h+self.longwave(waves,lead)+.7*self.mix(self._stencil(self.spatial,h),lead)
-            entry,stated=h,None
-            # One pass must stay the same sequence of operations as before the loop existed:
-            # their order fixes the last bits of every earlier run.
-            for turn in range(self.loops):
-                if turn:
-                    h=.5*(self.entry_norm(entry)+self.loop_norm(h))
-                h,loss=self._stage(1,h,lead,season,noise)
-                loss_b=loss_b+loss if turn else loss
-                if self.named and turn==self.loops-1:
-                    # The first guess already implies a value of every concept. The latent adds to it.
-                    base=self.regional(first)
-                    stated=base+self.concept_scale*self.concept(self.pool@self.survey(h).flatten(1,2),lead)
-                    given=stated if guide is None else torch.where(known,guide.to(stated),stated)
-                    told=((given-base)/self.concept_scale).clamp(-6,6)
-                    h=h+(self.regions.flatten(0,1)@self.inform(told,lead)).view_as(h)
-                if not turn:
-                    if delta is None:
-                        src=self.trace(now,old).flatten(1,2)
-                        advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
-                        delta=(advected-current[:,5:])/self.scale[5:]
-                    moved=.32*self.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
-                h=h+moved
-                h,loss=self._stage(2,h,lead,season,noise)
-                loss_c=loss_c+loss if turn else loss
-            if self.loops>1:
-                loss_b,loss_c=loss_b/self.loops,loss_c/self.loops
-            h=h+.6*self._stencil(self.spatial2,F.silu(h))
-            h,loss_d=self._stage(3,h,lead,season,noise)
-            norm,expand,activation,readout=self.final
-            hidden=expand(norm(h),lead)
-            if noise is not None:
-                hidden=hidden+self.spark(noise,lead)
-            hidden=activation(hidden)
-        delta=readout(hidden.float(),lead).permute(0,3,1,2)
-        return first+self.prior*delta,(loss_a+loss_b+loss_c+loss_d)*.25,stated
+            balance=0.
+            for part,h in zip(networks,lifted):
+                if change is not None:
+                    h=h+part.hint((change/self.prior).clamp(-5,5).permute(0,2,3,1),lead)
+                if outlook is not None:
+                    gap=((outlook-first).detach()/self.prior).clamp(-5,5)
+                    h=h+part.advice(gap.permute(0,2,3,1),lead)
+                if noise is not None:
+                    h=h+part.stir(noise,lead)
+                h,loss_a=self._stage(part,0,h,lead,season,noise)
+                with half(enabled=False):
+                    waves=part.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
+                h=h+part.longwave(waves,lead)+.7*part.mix(self._stencil(part.spatial,h),lead)
+                entry,stated=h,None
+                # One pass must stay the same sequence of operations as before the loop existed:
+                # their order fixes the last bits of every earlier run.
+                for turn in range(self.loops):
+                    if turn:
+                        h=.5*(part.entry_norm(entry)+part.loop_norm(h))
+                    h,loss=self._stage(part,1,h,lead,season,noise)
+                    loss_b=loss_b+loss if turn else loss
+                    if self.named and turn==self.loops-1:
+                        # The first guess already implies a value of every concept. The latent adds to it.
+                        base=self.regional(first)
+                        stated=base+self.concept_scale*self.concept(self.pool@self.survey(h).flatten(1,2),lead)
+                        given=stated if guide is None else torch.where(known,guide.to(stated),stated)
+                        told=((given-base)/self.concept_scale).clamp(-6,6)
+                        h=h+(self.regions.flatten(0,1)@self.inform(told,lead)).view_as(h)
+                    if not turn:
+                        if delta is None:
+                            src=self.trace(now,old).flatten(1,2)
+                            advected=transform(torch.cat((now[:,:5],src),1))[:,5:]
+                            delta=(advected-current[:,5:])/self.scale[5:]
+                        moved=.32*part.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
+                    h=h+moved
+                    h,loss=self._stage(part,2,h,lead,season,noise)
+                    loss_c=loss_c+loss if turn else loss
+                if self.loops>1:
+                    loss_b,loss_c=loss_b/self.loops,loss_c/self.loops
+                h=h+.6*self._stencil(part.spatial2,F.silu(h))
+                h,loss_d=self._stage(part,3,h,lead,season,noise)
+                norm,expand,activation,readout=part.final
+                hidden=expand(norm(h),lead)
+                if noise is not None:
+                    hidden=hidden+part.spark(noise,lead)
+                hidden=activation(hidden)
+                with half(enabled=False):
+                    added.append(readout(hidden.float(),lead).permute(0,3,1,2))
+                balance=balance+(loss_a+loss_b+loss_c+loss_d)*.25/len(networks)
+        return first,added,balance,stated

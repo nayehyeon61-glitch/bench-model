@@ -7,7 +7,9 @@ The forecasts start from the analyses within --known km of the place and from
 the climatology of the date elsewhere, with a transition of 1000 km. The table
 gives the error of the ensemble mean over the place divided by the spread of
 the analyses around the climatology there, as in skill_by_place.py, and in
-brackets its change against the forecasts that know the whole globe.
+brackets its change against the forecasts that know the whole globe. A
+dynamical core finer than the grid starts from the cells of the archive in all
+of them.
 """
 import argparse
 from pathlib import Path
@@ -71,7 +73,7 @@ def main():
     whole = None
     for radius in [np.inf, *sorted(args.known, reverse=True)]:
         known = torch.from_numpy(np.cos(np.pi / 2 * ((far - radius) / FADE).clip(0, 1)) ** 2).float()
-        error, _, spread = errors(net, data, issues, args.leads, settings, None if radius == np.inf else known)
+        error, _, spread = errors(net, data, issues, args.leads, settings, known)
         ratio = ((error * weight).sum((-2, -1)) / (spread * weight).sum((-2, -1))).sqrt().mean(-1)
         whole = ratio if whole is None else whole
         name = "전 지구" if radius == np.inf else f"{radius:,.0f} km 안"

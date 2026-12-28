@@ -45,18 +45,21 @@ def errors(net, data, issues, leads, settings, known=None):
     """Squared error of the mean, fair CRPS and squared anomaly of the analyses, each [leads,83,H,W], case means.
 
     known [H,W] in 0..1 scales the anomalies of the two analyses that start a
-    forecast. Where it is 0 the forecast starts from the climatology.
+    forecast. Where it is 0 the forecast starts from the climatology. The
+    archive holds no forecast of the dynamical core from such a start.
     """
     steps = [hours // 12 for hours in leads]
     settings = dict(settings, steps=max(steps))
     error, score, spread = (torch.zeros(len(steps), C, *net.shape) for _ in range(3))
     for i in issues:
         kept = {k: [] for k in steps}
-        pair = data.batch([i], 0)[0][0]
-        if known is not None:
+        pair, ahead = data.batch([i], 0)[0][0], None
+        if known is None:
+            ahead = net.stored_outlook(data, [i])
+        else:
             phase = clock(data.time[i] + np.arange(-1, 1) * DT).to(net.area)
             pair = net.decode(net.encode(pair.to(net.area), phase) * known.to(net.area), phase).float()
-        for _, k, fields in trajectories(net, pair, data.time[i], settings):
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, ahead=ahead):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):

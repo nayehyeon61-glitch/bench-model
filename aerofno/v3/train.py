@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import cells, checkpoint, concepts, dynamics, local, optim, propagator
+from . import cells, checkpoint, concepts, detail, dynamics, local, optim, propagator
 from .codec import fit_stats
-from .data import Archive, LEVELS, channels, load_grid
+from .data import Archive, LEVELS, channels, load_grid, load_relief
 from .model import SphereForecast
 from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
@@ -37,7 +37,7 @@ def validate_config(cfg):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
                        (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
-                       (a, 'places'), (a, 'core_truncation')):
+                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
     if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], t['extend_knots'])):
@@ -47,7 +47,8 @@ def validate_config(cfg):
     if type(a['loops']) is not int or not 1 <= a['loops'] <= 8:
         raise ValueError('loops must be an integer in 1..8')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
-                             'local_frames','cell_frames','check_every','validation_members')]
+                             'local_frames','cell_frames','detail_updates','check_every',
+                             'validation_members')]
     counts += [a['propagator_degree'], a['local_passes'], a['cell_around'], a['core_step']]
     counts += [f[k] for k in ('steps','members','member_batch')]
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
@@ -117,7 +118,7 @@ def reshuffled(ids, rng):
         yield from rng.permutation(ids)
 
 
-def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None):
+def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None, focus=None):
     """One optimizer step, sharpness-aware when training.sharpness is positive.
 
     The sharpness-aware step of Foret et al. (2021) evaluates the gradient at
@@ -133,7 +134,7 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None)
     def gradient():
         opt.zero_grad(set_to_none=True)
         rng = torch.Generator(device=device).manual_seed(seed)
-        return rollout(net, data, ids, steps, cfg, physics, members, rng)[0]
+        return rollout(net, data, ids, steps, cfg, physics, members, rng, focus)[0]
 
     terms = gradient()
     if t['sharpness']:
@@ -169,15 +170,20 @@ def _initialize(args, cfg, data, train_ids):
 
     reports = {}
     parent, learned, fitted_already = None, 0, bool(args.base)
+    new_detail = arch['core_detail'] > 0
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
         parent, learned = old['period'], old['training']['curriculum'][-1]['steps']
-        if old['architecture'] != arch:
+        if old['architecture'] == arch:
+            new_detail = False
+        else:
             if args.mode == 'lora':
                 raise ValueError('An adapter keeps the architecture of its base model')
-            # A new first guess changes what every forecast step has to add.
-            net, fitted_already, learned = checkpoint.with_core(net, arch), False, 0
+            if {**old['architecture'], 'core_detail': arch['core_detail']} != arch:
+                # A new first guess changes what every forecast step has to add.
+                fitted_already, learned = False, 0
+            net = checkpoint.with_core(net, arch, load_relief(args.relief) if args.relief else net.relief)
     elif args.atlas:
         net = checkpoint.from_atlas(args.atlas, arch, data.lat, data.lon)
         source = json.loads((args.atlas / 'lock.json').read_text())['config']
@@ -192,7 +198,7 @@ def _initialize(args, cfg, data, train_ids):
         if arch['propagator_modes']:
             fitted, reports['propagator'] = first_guess(stats)
             stats.update(fitted)
-        net = SphereForecast(arch, data.lat, data.lon, static, regions, stats)
+        net = SphereForecast(arch, data.lat, data.lon, static, regions, stats, load_relief(args.grid))
     if net.core is not None:
         dynamics.check(net.core, data)
         if not fitted_already:
@@ -203,6 +209,11 @@ def _initialize(args, cfg, data, train_ids):
     if arch['cell_components'] and not fitted_already:
         fitted, reports['cells'] = cells.fit(net, data, train_ids, t['cell_frames'])
         net.install_cells(fitted)
+    if new_detail:
+        # Last, because the regressions are fitted to forecasts from an analysis of the fine part.
+        if args.fine is None:
+            raise ValueError('core_detail is fitted to analyses on finer cells: give their archive with --fine')
+        reports['detail'] = detail.fit(net, data, Archive(args.fine), train_ids, t['detail_updates'], t['seed'])
     if arch['concepts'] and not fitted_already:
         # A base model brings the spread of its concepts. Here the first guess is new.
         net.concept_scale.copy_(concepts.fit_scale(net, data, train_ids, t['normalization_frames']))
@@ -210,6 +221,15 @@ def _initialize(args, cfg, data, train_ids):
         if parent and np.datetime64(parent[key]) > np.datetime64(cfg['period'][key]):
             raise ValueError('Base used data beyond the new training or selection cutoff')
     return net, reports, learned
+
+
+def load_focus(path, net):
+    """Weights [H,W] of the cells in the scores, scaled to a mean of one over the globe."""
+    focus = torch.from_numpy(np.load(path, allow_pickle=False)).float()
+    if focus.shape != net.shape or not focus.isfinite().all() or (focus <= 0).any():
+        raise ValueError('Expected one positive weight per cell')
+    area = net.area[0, 0].cpu()
+    return focus / ((focus * area).sum() / area.sum())
 
 
 def prepare(device, tf32=False):
@@ -233,6 +253,8 @@ def prepare(device, tf32=False):
 def run(args):
     cfg = json.loads(args.config.read_text())
     validate_config(cfg)
+    if args.fit_only and not args.base:
+        raise ValueError('--fit-only gives the network of a --base model another first guess')
     device = prepare(args.device, args.tf32)
     began = time.monotonic()
     t, p = cfg['training'], cfg['period']
@@ -252,6 +274,7 @@ def run(args):
     net, fits, learned = _initialize(args, cfg, data, initial)
     net = net.to(device)
     physics = Physics(LEVELS).to(device)
+    focus = load_focus(args.focus, net).to(device) if args.focus else None
     params = configure(net, args.mode)
     opt = optim.build(net, params, t)
     decay = torch.optim.lr_scheduler.LambdaLR(opt, schedule(cfg))
@@ -259,10 +282,17 @@ def run(args):
     meta = dict(config=cfg, mode=args.mode, source=str(source), sha256=checkpoint.digest(source),
                 shape=list(net.shape), trainable=sum(v.numel() for v in params),
                 total=sum(v.numel() for v in net.parameters()), surface_mask=data.surface is not None,
-                propagator=fits.get('propagator'), local=fits.get('local'), cells=fits.get('cells'), device=str(device),
+                focus=str(args.focus) if args.focus else None,
+                propagator=fits.get('propagator'), local=fits.get('local'), cells=fits.get('cells'),
+                detail=fits.get('detail'), device=str(device),
                 accelerator=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
                 validation_inits=[str(data.time[i]) for i in cases])
     (out / 'run.json').write_text(json.dumps(meta, indent=2))
+    if args.fit_only:
+        # The weights have had no other training than that of the base, and the stored settings say so.
+        trained = checkpoint.load(args.base)[1]
+        checkpoint.save(out / 'model.pt', net, dict(trained, architecture=cfg['architecture'], period=p), fits)
+        return
     best = math.inf
     selected = None
     global_step = 0
@@ -272,7 +302,8 @@ def run(args):
         for step in range(1, stage['updates']+1):
             net.train()
             ids = np.fromiter(order, np.int64, t['batch'])
-            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step, stage.get('members'))
+            terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step,
+                           stage.get('members'), focus)
             decay.step()
             global_step += 1
             if step == stage['updates'] and t['extend_knots'] and n >= learned:
@@ -310,12 +341,17 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--config', type=Path, default=Path('configs/v33.json'))
+    parser.add_argument('--config', type=Path, default=Path('configs/v34.json'))
     parser.add_argument('--out', type=Path, required=True, help='New directory')
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--grid', type=Path, help='Start with new weights and this grid.npz')
     source.add_argument('--atlas', type=Path, help='Directory with original Atlas weights.pt and lock.json')
     source.add_argument('--base', type=Path, help='Full V3 model.pt')
+    parser.add_argument('--relief', type=Path, help='grid.npz with the finer relief, to give a --base model a finer core')
+    parser.add_argument('--fine', type=Path, help='ERA5 archive on cells of half the size, to fit core_detail')
+    parser.add_argument('--focus', type=Path, help='focus.npy with a weight per cell, as aerofno.v3.controller writes it')
+    parser.add_argument('--fit-only', action='store_true',
+                        help='Fit the first guess of the configuration to a --base model and stop before the training')
     parser.add_argument('--mode', choices=['joint','backbone','transfer','lora'], default='joint')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--tf32', action='store_true', help='Faster float32 products on recent NVIDIA GPUs')

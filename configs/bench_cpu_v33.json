@@ -7,7 +7,7 @@
     "noise_degree": 24, "noise_lengths_km": [5000, 2500, 1250, 0], "noise_pairs": 6,
     "propagator_degree": 20, "propagator_modes": 256, "seasonal_routing": true,
     "concepts": [], "sparse": false, "loops": 1, "trunk": "dense", "precision": "bf16", "local_kernel": 5, "local_components": 32, "local_passes": 3,
-    "cell_components": 24, "cell_around": 6, "links": 0, "places": 0, "core_truncation": 0, "core_step": 1800
+    "cell_components": 24, "cell_around": 6, "links": 0, "places": 0, "core_truncation": 0, "core_step": 1800, "core_drag": 0, "core_detail": 0, "networks": 1
   },
   "period": {"start":"2010-01-01T00","validation":"2019-01-01T00","stop":"2020-01-01T00"},
   "training": {
@@ -15,7 +15,7 @@
     "optimizer": "muon", "lr": 0.0005, "muon_lr": 0.01, "lr_floor": 0.1, "warmup": 100, "weight_decay": 0.005,
     "grad_clip": 1.0, "sharpness": 0.0, "concept_teacher": 0.0, "detach_every": 2,
     "validation_cases": 8, "validation_members": 4,
-    "normalization_frames": 1024, "climatology": "harmonic", "propagator_frames": 8192, "local_frames": 1643, "cell_frames": 6573, "extend_knots": true,
+    "normalization_frames": 1024, "climatology": "harmonic", "propagator_frames": 8192, "local_frames": 1643, "cell_frames": 6573, "detail_updates": 6000, "extend_knots": true,
     "pool_factors": [2, 4],
     "curriculum": [
       {"steps": 1, "updates": 600, "members": 1}, {"steps": 1, "updates": 300}, {"steps": 2, "updates": 200},

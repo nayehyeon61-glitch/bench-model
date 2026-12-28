@@ -188,6 +188,17 @@ def load_grid(path, lat, lon):
     return torch.from_numpy(static), torch.from_numpy(regions)
 
 
+def load_relief(path):
+    """Mean height of the surface in metres on cells of 1.4 degrees, or None if the file holds none."""
+    with np.load(path, allow_pickle=False) as z:
+        if "relief" not in z:
+            return None
+        relief = z["relief"].astype(np.float32)
+    if relief.ndim != 2 or relief.shape[1] != 2 * relief.shape[0] or not np.isfinite(relief).all():
+        raise ValueError("Expected finite relief[H,2H]")
+    return torch.from_numpy(relief)
+
+
 def _aggregate(x, src, dst, axis, periodic=False):
     """Area-average piecewise constant cells, including partial overlap at the seam."""
     if np.array_equal(src, dst):
@@ -211,6 +222,15 @@ def _aggregate(x, src, dst, axis, periodic=False):
         used = np.flatnonzero(weight)
         pooled[j] = np.einsum("i,i...->...", weight[used] / (hi - lo), data[used])
     return np.moveaxis(pooled, 0, axis)
+
+
+def make_relief(source, rows=128):
+    """Mean height of the surface in metres on a grid of `rows` equal rows, for a dynamical core that is finer than the state."""
+    with np.load(Path(source) / "static.npz", allow_pickle=False) as z:
+        height, sy, sx = z["geopotential"] / 9.80665, *_axes(z["lat"], z["lon"])
+    size = 180 / rows
+    height = _aggregate(height, sy, (np.arange(rows) + .5) * size - 90, 0)
+    return _aggregate(height, sx, np.arange(2 * rows) * size, 1, periodic=True).astype(np.float32)
 
 
 def make_grid(source, lat, lon):
@@ -258,7 +278,8 @@ def main():
     static, regions = make_grid(args.source, lat, lon)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("xb") as f:
-        np.savez_compressed(f, static=static, regions=regions, region_names=REGIONS, lat=lat, lon=lon)
+        np.savez_compressed(f, static=static, regions=regions, region_names=REGIONS, lat=lat, lon=lon,
+                            relief=make_relief(args.source))
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ def _target(archive, ids, device, masking):
     return torch.from_numpy(x).to(device), ps
 
 
-def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None):
+def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None, focus=None):
     """One batch. In training mode accumulate gradients, never step the optimizer.
 
     Exactly two analyses initialize every member. Each member then follows its
@@ -88,6 +88,9 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     above zero, training replaces that share of the concepts by their true
     values before the later stages are told, as an intervention at inference
     does (Espinosa Zarlenga et al., 2022). The network's own statement is scored.
+
+    focus [H,W] multiplies the area of the cells in the scores, for a network
+    that the controller wants to be best in a part of the globe.
     """
     training = net.training
     if training and (physics is None or not torch.is_grad_enabled()):
@@ -101,6 +104,7 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     # is the mean absolute error.
     silent = training and m == 1
     device, area = net.area.device, net.area
+    counted = area if focus is None else area * focus
     ids = np.atleast_1d(ids)
     if not 1 <= steps <= 30 or (ids+steps >= len(archive.time)).any():
         raise ValueError('Missing rollout targets or invalid horizon')
@@ -137,14 +141,14 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
         sample, balance, stated = net(old, now, calendar, k, noise, *told, ahead=ahead if k == 1 else None)
         pred = net.decode(sample, calendar[:, 2])
         grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
-        score = ensemble_score(grouped, encoded, area, channel, fair).mean()
+        score = ensemble_score(grouped, encoded, counted, channel, fair).mean()
         scores.append(score.detach())
         terms = {'crps': score}
         if stated is not None:
             own = stated.unflatten(0, (len(ids), m)).transpose(0, 1)
             terms['concept'] = (crps(own, net.regional(encoded), fair) / net.concept_scale).mean()
         if training:
-            coarse = [ensemble_score(grouped, encoded, area, channel, fair, f).mean() for f in t['pool_factors']]
+            coarse = [ensemble_score(grouped, encoded, counted, channel, fair, f).mean() for f in t['pool_factors']]
             terms.update(pooled=torch.stack(coarse).mean() if coarse else score.new_zeros(()), balance=balance)
             terms.update(physics(pred.unflatten(0, (len(ids), m)), y, area, ps, fair))
             subtotal = subtotal + weight*sum(

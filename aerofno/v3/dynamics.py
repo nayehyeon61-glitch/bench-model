@@ -9,9 +9,10 @@ vertical differences of Simmons and Burridge (1981) and a semi-implicit
 leapfrog step.
 
 Water vapour is carried along, makes air lighter, and condenses where the air
-gets close to saturation. Its latent heat is the only heating. Radiation,
-turbulence, convection and the surface fluxes are missing, so the core drifts.
-The regressions that read its forecast remove what is systematic about that.
+gets close to saturation. Its latent heat is the only heating. On request the
+ground slows the wind near it. Radiation, convection and the surface fluxes of
+heat and water are missing, so the core drifts. The regressions that read its
+forecast remove what is systematic about that.
 
 The forecast is the analysis plus the change that the core computes. Errors of
 the interpolation between pressure and sigma levels mostly cancel that way.
@@ -19,6 +20,8 @@ the interpolation between pressure and sigma levels mostly cancel that way.
 The command line writes the forecasts from the analyses of an archive to
 outlook.npy beside its state.npy. The fits and the first step of every
 rollout read them there. Without that file they run the core themselves.
+A core that is finer than the archive (scales.py) can take the start of these
+forecasts from a second archive on finer cells.
 """
 import argparse
 import hashlib
@@ -31,7 +34,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .data import LEVELS, RELIEF, Archive, load_grid
+from .data import LEVELS, RELIEF, Archive, load_grid, load_relief
 
 RADIUS, SPIN, GRAVITY, GAS, KAPPA = 6.371e6, 7.292e-5, 9.80665, 287.05, 2 / 7
 LATENT = 2.5e6 / 1004.6  # K per unit of condensed specific humidity
@@ -40,9 +43,12 @@ EDGES = (0., .075, .125, .175, .225, .275, .35, .45, .55, .65, .775, .8875, .962
 REFERENCE = 300.  # K, the isothermal state around which gravity waves are implicit
 OFF_CENTRE = .8  # 0 is the trapezoidal rule. More damps the gravity waves of an unbalanced start.
 ROBERT = .03  # filter of the leapfrog scheme
-DIFFUSION = 6 * 3600.  # s, e-folding time of the shortest wave
+DIFFUSION = 6 * 3600.  # s. The shortest wave falls to 1/e in twice this time.
+CALM = .7  # sigma level where the drag of the ground ends (Held and Suarez, 1994)
+COURANT = .95  # Waves that the strongest wind of a layer carries further than this in one step are damped.
 HUMID, CONDENSATION = .8, 2 * 3600.  # relative humidity above which water condenses, and how fast
 LAST = 4  # steps whose vertical motion is averaged
+ROWS = 24  # latitude rows that a processor works on at a time
 
 
 def legendre(mu, truncation):
@@ -111,19 +117,25 @@ class Core(nn.Module):
     logarithm of the surface pressure.
     """
 
-    def __init__(self, lat, width, height, truncation, step):
+    def __init__(self, lat, width, height, truncation, step, drag=0):
+        """drag is the time in seconds in which the ground takes the wind at it to 1/e. Zero leaves it out."""
         super().__init__()
         lat = np.asarray(lat, dtype=np.float64)
         rows = len(lat)
-        if type(truncation) is not int or not 2 <= truncation < min(rows, width // 2):
-            raise ValueError("core_truncation must be an integer from 2 to below the number of rows")
+        if type(truncation) is not int or not 2 <= truncation < self.limit(rows, width):
+            raise ValueError("core_truncation must be an integer above one that the grid resolves")
         if not 0 < step <= 3600 or 12 * 3600 % step:
             raise ValueError("core_step must divide 12 h and not exceed one hour")
+        if not (drag == 0 or 3600 <= drag < math.inf):
+            raise ValueError("core_drag must be zero or at least one hour, in seconds")
         self.truncation, self.step, self.steps = truncation, float(step), round(12 * 3600 / step)
+        self.drag = float(drag)
         self.layers = len(EDGES) - 1
 
         def keep(name, value):
-            self.register_buffer(name, torch.as_tensor(np.asarray(value), dtype=torch.float32), persistent=False)
+            # Far beyond the rounding error the products with these would be denormal, which a processor computes slowly.
+            value = np.where(np.abs(value) < 1e-20, 0., value)
+            self.register_buffer(name, torch.as_tensor(value, dtype=torch.float32), persistent=False)
 
         # A Gaussian grid that multiplies two fields without aliasing.
         self.rows = 2 * math.ceil((3 * truncation + 1) / 4)
@@ -142,6 +154,7 @@ class Core(nn.Module):
         keep("flux_east", (p * weight / square / RADIUS).transpose(0, 2, 1))
         keep("flux_north", (slope * weight / square / RADIUS).transpose(0, 2, 1))
         laplace = -n * (n + 1) / RADIUS**2
+        keep("n", n)
         keep("laplace", laplace)
         keep("inverse_laplace", np.divide(1, laplace, out=np.zeros(wide), where=n > 0))
         keep("m", n[:, None, None])
@@ -149,25 +162,7 @@ class Core(nn.Module):
         keep("square", square[:, None])
         scale = n * (n + 1) / (truncation * (truncation + 1))
         keep("damping", np.exp(-self.step / DIFFUSION * scale**4))
-
-        # The grid of the analyses: least-squares coefficients, and synthesis.
-        sine, cosine = np.sin(np.deg2rad(lat)), np.cos(np.deg2rad(lat)).clip(1e-3)
-        q, bend = legendre(sine, truncation)
-        root = np.sqrt(cosine)
-        fit, relay = np.zeros((wide, rows, wide)), np.zeros((wide, rows, self.rows))
-        fine = legendre(mu, truncation)[0]
-        for k in range(wide):
-            fit[k, :, k:] = (np.linalg.pinv(q[k, k:wide].T * root[:, None], rcond=1e-4) * root).T
-            # The winds times cos(lat) have one more degree. They go to the Gaussian rows directly.
-            coefficients = np.linalg.pinv(q[k, k:wide + 1].T * root[:, None], rcond=1e-4) * root
-            relay[k] = coefficients.T @ fine[k, k:wide + 1]
-        keep("fit", fit)
-        keep("relay", relay)
-        keep("synthesis_out", q[:, :wide] * inside)
-        keep("east_out", q[:, :wide] * inside / RADIUS)
-        keep("north_out", bend[:, :wide] * inside / RADIUS)
-        keep("cosine", cosine[:, None])
-        self.width = width
+        keep("one", np.ones(wide))
 
         # Vertical differences.
         edges = np.asarray(EDGES)
@@ -178,6 +173,9 @@ class Core(nn.Module):
         alpha[0] = math.log(2)
         hydrostatic = GAS * (np.triu(np.broadcast_to(ratio, (self.layers,) * 2), 1) + np.diag(alpha))
         warming = KAPPA * REFERENCE * (np.tril(ratio[:, None] * thick / thick[:, None], -1) + np.diag(alpha))
+        # A state follows from the one two steps before it.
+        slowing = 2 * self.step / self.drag * ((middle - CALM) / (1 - CALM)).clip(0) if drag else 0 * middle
+        keep("slowed", np.exp(-slowing)[:, None, None])
         keep("inner", edges[1:-1, None, None])
         keep("thick", thick[:, None, None])
         keep("middle", middle[:, None, None])
@@ -193,15 +191,43 @@ class Core(nn.Module):
         height = torch.as_tensor(height, dtype=torch.float32)
         if height.shape != (rows, width) or not height.isfinite().all():
             raise ValueError("Expected the height of the surface in metres at every cell")
+        self.width = width
         self.register_buffer("ground", GRAVITY * height, persistent=False)
+        self._connect(lat, keep)
+
+    @staticmethod
+    def limit(rows, width):
+        """The truncation must stay below this."""
+        return min(rows, width // 2)
+
+    def _connect(self, lat, keep):
+        """Matrices between the coefficients and the grid of the analyses: least squares, and synthesis."""
+        truncation, rows, wide = self.truncation, len(lat), self.truncation + 1
+        inside = (np.arange(wide)[None] >= np.arange(wide)[:, None])[..., None]
+        sine, cosine = np.sin(np.deg2rad(lat)), np.cos(np.deg2rad(lat)).clip(1e-3)
+        q, bend = legendre(sine, truncation)
+        root = np.sqrt(cosine)
+        fit, relay = np.zeros((wide, rows, wide)), np.zeros((wide, rows, self.rows))
+        fine = legendre(np.polynomial.legendre.leggauss(self.rows)[0], truncation)[0]
+        for k in range(wide):
+            fit[k, :, k:] = (np.linalg.pinv(q[k, k:wide].T * root[:, None], rcond=1e-4) * root).T
+            # The winds times cos(lat) have one more degree. They go to the Gaussian rows directly.
+            coefficients = np.linalg.pinv(q[k, k:wide + 1].T * root[:, None], rcond=1e-4) * root
+            relay[k] = coefficients.T @ fine[k, k:wide + 1]
+        keep("fit", fit)
+        keep("relay", relay)
+        keep("synthesis_out", q[:, :wide] * inside)
+        keep("east_out", q[:, :wide] * inside / RADIUS)
+        keep("north_out", bend[:, :wide] * inside / RADIUS)
+        keep("cosine", cosine[:, None])
         self.register_buffer("orography", self._times(self._waves(self.ground[None]), self.fit), persistent=False)
 
     def settings(self):
         """What a stored forecast depends on besides the analysis."""
         surface = hashlib.sha256(self.ground.cpu().numpy().tobytes()).hexdigest()
         return dict(truncation=self.truncation, step=self.step, edges=list(EDGES), reference=REFERENCE,
-                    off_centre=OFF_CENTRE, robert=ROBERT, diffusion=DIFFUSION, humid=HUMID,
-                    condensation=CONDENSATION, last=LAST, surface=surface)
+                    off_centre=OFF_CENTRE, robert=ROBERT, diffusion=DIFFUSION, drag=self.drag, calm=CALM, humid=HUMID,
+                    condensation=CONDENSATION, courant=COURANT, last=LAST, surface=surface)
 
     # Transforms ---------------------------------------------------------------
 
@@ -232,26 +258,57 @@ class Core(nn.Module):
         return self._grid(torch.cat((u, v), 1), columns).chunk(2)
 
     def _curl_and_divergence(self, x, y):
-        """Of vectors whose components times cos(latitude) are x and y."""
-        x, y = self._waves(x), self._waves(y)
+        """Of vectors from the zonal waves x and y of their components times cos(latitude)."""
         curl = self._times(self._along(y), self.flux_east) + self._times(x, self.flux_north)
         return curl, self._times(self._along(x), self.flux_east) - self._times(y, self.flux_north)
 
     # Time stepping --------------------------------------------------------------
 
-    def _tendency(self, state):
-        """Rate of change of the coefficients, and what the moist physics and the output need of the grid fields."""
-        cases, layers = state.shape[1] // (4 * self.layers + 1), self.layers
-        shape = (cases, layers, self.rows, self.columns)
-        vorticity, divergence, temperature, humidity, surface = state.split([cases * layers] * 4 + [cases], 1)
-        u, v = (x.view(shape) for x in self._winds(vorticity, divergence, self.east, self.north, self.columns))
-        zeta, div, t, q, log_p = self._grid(self._times(state, self.synthesis), self.columns).split(
-            [cases * layers] * 4 + [cases])
-        zeta, div, t, q, log_p = zeta.view(shape), div.view(shape), t.view(shape), q.view(shape), log_p[:, None]
-        slope = torch.cat((self._times(self._along(surface), self.east), self._times(surface, self.north)), 1)
-        px, py = (x[:, None] for x in self._grid(slope, self.columns).chunk(2))
+    def _tendency(self, state, wet=None):
+        """Rate of change of the coefficients, the temperature, humidity and log surface pressure on the
+        Gaussian grid, vertical velocity over pressure, condensation, and the strongest wind of every layer.
 
-        along = (u * px + v * py) / self.square
+        Water condenses from the state whose grid fields are `wet`, by default from this one.
+        """
+        cases, layers = state.shape[1] // (4 * self.layers + 1), self.layers
+        vorticity, divergence, temperature, _, surface = state.split([cases * layers] * 4 + [cases], 1)
+        psi, chi = vorticity * self.inverse_laplace, divergence * self.inverse_laplace
+        waves = torch.cat((self._times(state, self.synthesis),
+                           self._times(self._along(chi), self.east) - self._times(psi, self.north),
+                           self._times(self._along(psi), self.east) + self._times(chi, self.north),
+                           self._times(self._along(surface), self.east), self._times(surface, self.north)), 1)
+        # A processor works on a few rows at a time, so that their fields stay in its cache.
+        block = self.rows if state.is_cuda else ROWS
+        parts = []
+        for low in range(0, self.rows, block):
+            rows = slice(low, low + block)
+            fields = self._grid(waves[..., rows], self.columns)
+            parts.append(self._advect(fields, cases, rows, wet and [x[:, :, rows] for x in wet]))
+        products, fields, omega, rain, fastest = zip(*parts)
+        products = torch.cat(products, -1)
+        fields = [torch.cat(x, 2) for x in zip(*fields)]
+        omega, rain, fastest = torch.cat(omega, 2), torch.cat(rain, 2), torch.stack(fastest).amax(0)
+
+        x, y, scalars = products.split([3 * cases * layers, 3 * cases * layers, (3 * layers + 1) * cases], 1)
+        curl, spread = self._curl_and_divergence(x, y)
+        energy, heating, wetting, sinking = self._times(scalars, self.analysis).split(
+            [cases * layers] * 3 + [cases], 1)
+        push, heat_flux, water_flux = spread.chunk(3, 1)
+        height = self.orography + self._columns(self.hydrostatic, temperature)
+        rate = torch.cat((curl[:, :cases * layers], push - self.laplace * (height + energy),
+                          heating - heat_flux, wetting - water_flux, sinking), 1)
+        return rate, fields, omega, rain, fastest
+
+    def _advect(self, fields, cases, rows, wet):
+        """Zonal waves of the products of the grid fields of some rows, and what else these rows give."""
+        shape = (cases, self.layers, *fields.shape[1:])
+        zeta, div, t, q, log_p, u, v, px, py = fields.split(
+            [cases * self.layers] * 4 + [cases] + [cases * self.layers] * 2 + [cases] * 2)
+        zeta, div, t, q, u, v = (x.view(shape) for x in (zeta, div, t, q, u, v))
+        log_p, px, py = log_p[:, None], px[:, None], py[:, None]
+        square = self.square[rows]
+
+        along = (u * px + v * py) / square
         inflow = div + along
         column = (inflow * self.thick).cumsum(1)
         total = column[:, -1:]
@@ -264,23 +321,16 @@ class Core(nn.Module):
         above = F.pad(column[:, :-1], (0, 0, 0, 0, 1, 0))
         # Vertical velocity over pressure.
         omega = along - self.ratio * above / self.thick - self.alpha * inflow
-        spin = zeta + self.coriolis
+        spin = zeta + self.coriolis[rows]
+        rain = self._condense(*(wet or (t, q, log_p)))
         fx = spin * v - lifted(u) - GAS * t * px
         fy = -spin * u - lifted(v) - GAS * t * py
-        heating = t * div - lifted(t) + KAPPA * t * omega
-        wetting = q * div - lifted(q)
-        energy = (u.square() + v.square()) / (2 * self.square)
-
-        curl, spread = self._curl_and_divergence(
-            *(torch.cat((f, w * t, w * q)).flatten(0, 1) for f, w in ((fx, u), (fy, v))))
-        scalars = torch.cat((energy.flatten(0, 1), heating.flatten(0, 1), wetting.flatten(0, 1), -total[:, 0]))
-        energy, heating, wetting, sinking = self._times(self._waves(scalars), self.analysis).split(
-            [cases * layers] * 3 + [cases], 1)
-        push, heat_flux, water_flux = spread.chunk(3, 1)
-        height = self.orography + self._columns(self.hydrostatic, temperature)
-        rate = torch.cat((curl[:, :cases * layers], push - self.laplace * (height + energy),
-                          heating - heat_flux, wetting - water_flux, sinking), 1)
-        return rate, (t, q, log_p), omega
+        heating = t * div - lifted(t) + KAPPA * t * omega + LATENT * rain
+        wetting = q * div - lifted(q) - rain
+        energy = (u.square() + v.square()) / (2 * square)
+        products = (fx, u * t, u * q, fy, v * t, v * q, energy, heating, wetting, -total)
+        products = self._waves(torch.cat([x.flatten(0, 1) for x in products]))
+        return products, (t, q, log_p), omega, rain, (2 * energy.amax((-2, -1))).sqrt()
 
     def _columns(self, matrix, x):
         """Apply a matrix [layers, layers] to the layers of every case."""
@@ -322,19 +372,14 @@ class Core(nn.Module):
     def _integrate(self, state):
         """The coefficients after 12 h, the vertical motion of the last steps and the condensed water (kg m-2)."""
         cases = state.shape[1] // (4 * self.layers + 1)
-        damping = torch.cat((self.damping.expand(4 * self.layers * cases, 1, -1),
-                             torch.ones_like(self.damping).expand(cases, 1, -1)))
-        spare = state.new_zeros(state.shape[0], 2 * self.layers * cases, *state.shape[2:])
+        damping = torch.cat((self.slowed.repeat(2 * cases, 1, 1) * self.damping,
+                             self.damping.expand(2 * self.layers * cases, 1, -1), self.one.expand(cases, 1, -1)))
         old = now = state
         water = motion = 0.
         previous = None
         for k in range(self.steps):
-            rate, fields, omega = self._tendency(now)
             # A decay is unstable in a leapfrog step unless it reads the older of the two states.
-            rain = self._condense(*(previous or fields))
-            previous = fields
-            heat = self._times(self._waves(torch.cat((LATENT * rain, -rain)).flatten(0, 1)), self.analysis)
-            rate = rate + torch.cat((spare, heat, spare[:, :cases]), 1)
+            rate, fields, omega, rain, fastest = self._tendency(now, previous)
             pressure = fields[2].exp()
             water = water + (rain * self.thick).sum(1) * pressure[:, 0] * (self.step / GRAVITY)
             if k >= self.steps - LAST:
@@ -342,12 +387,17 @@ class Core(nn.Module):
             if k == 0:
                 # Half a step forward, then a leapfrog over it.
                 middle = now + .5 * self.step * rate
-                rate = self._tendency(middle)[0] + torch.cat((spare, heat, spare[:, :cases]), 1)
+                rate = self._tendency(middle, fields)[0]
                 new = self._advance(now, middle, rate, self.step / 2, self.implicit_half) * damping
             else:
                 new = self._advance(old, now, rate, self.step, self.implicit) * damping
+                carried = COURANT * RADIUS / (self.step * fastest.clamp_min(1.)).view(-1, 1)
+                if (carried < self.truncation).any():
+                    # A leapfrog step amplifies the shorter waves. The NCAR CCM3 damps them in the same way.
+                    limit = (carried / self.n.clamp_min(1)).clamp_max(1)**10
+                    new[:, :4 * len(limit)] *= limit.repeat(4, 1)[:, None]
                 now = now + ROBERT * (old - 2 * now + new)
-            old, now = now, new
+            old, now, previous = now, new, fields
         return now, motion, water
 
     # Between the analyses and the coefficients ------------------------------------
@@ -362,7 +412,7 @@ class Core(nn.Module):
         wind = self._waves(torch.cat(columns[2:]) * self.cosine)
         x, y = self._grid(self._times(wind, self.relay), self.columns).chunk(2)
         scalars = self._times(self._waves(torch.cat((*columns[:2], log_p[:, 0]))), self.fit)
-        return torch.cat((*self._curl_and_divergence(x, y), scalars), 1)
+        return torch.cat((*self._curl_and_divergence(self._waves(x), self._waves(y)), scalars), 1)
 
     def _finish(self, state):
         """T, q, u, v, z on the pressure levels of the analyses, the lowest layer of T, u, v, and the log p of the layers."""
@@ -383,17 +433,27 @@ class Core(nn.Module):
         return fields, [x[:, -1:] for x in (t, u, v)], at
 
     @torch.no_grad()
-    def forward(self, now):
+    def forward(self, now, finer=None):
         """The physical state [B,83,H,W] that the core expects 12 h after the physical state `now`.
+
+        `finer` is the same state on finer cells, for a FineCore that was told of them.
 
         A member whose winds are too strong for the time step would turn
         infinite. For such a member the core forecasts no change.
         """
+        if now.is_cuda:
+            return self._forecast(now, finer)
+        # One member at a time stays in the cache of a processor.
+        starts = [None] * len(now) if finer is None else finer.split(1)
+        return torch.cat([self._forecast(*pair) for pair in zip(now.split(1), starts)])
+
+    def _forecast(self, now, finer):
         n = len(LEVELS)
         with torch.autocast(now.device.type, enabled=False):
             now = now.float()
-            t, q, u, v, z = (now[:, i:i + n] for i in range(5, 5 + 5 * n, n))
-            start = self._begin(t, q, u, v, z)
+            t = now[:, 5:5 + n]
+            start = now if finer is None else finer.float()
+            start = self._begin(*(start[:, i:i + n] for i in range(5, 5 + 5 * n, n)))
             end, motion, water = self._integrate(start)
             before, low_before, _ = self._finish(start)
             after, low_after, at = self._finish(end)
@@ -401,13 +461,17 @@ class Core(nn.Module):
             warm, x, y = (b - a for a, b in zip(low_before, low_after))
             pressure = now[:, 1:2] * change[:, -1:] / (GAS * t[:, -1:])
             # Vertical motion and rain come from the core itself. The wind at 10 m changes less than that of the lowest layer.
-            motion = interpolate(self._sample(motion), at, self.levels.expand(at.shape))
+            motion = self._on_levels(motion, at)
             water = self._sample(water[:, None])
             upper = now[:, 5:5 + 5 * n] + change
             moist = upper[:, n:2 * n].clamp_min(0)
             forecast = torch.cat((now[:, :1] + warm, now[:, 1:2] + pressure, now[:, 2:3] + .7 * x, now[:, 3:4] + .7 * y,
                                   .001 * water, upper[:, :n], moist, upper[:, 2 * n:], motion), 1)
             return torch.where(forecast.isfinite().flatten(1).all(1)[:, None, None, None], forecast, now)
+
+    def _on_levels(self, field, at):
+        """A field of the layers at the pressure levels and cells of the analyses."""
+        return interpolate(self._sample(field), at, self.levels.expand(at.shape))
 
     def _sample(self, field):
         """Fields on the Gaussian grid at the cells of the analyses."""
@@ -417,8 +481,13 @@ class Core(nn.Module):
 
 
 def check(core, archive):
-    """Refuse stored forecasts of a core with other settings."""
-    if archive.outlook is not None and archive.outlook_settings != core.settings():
+    """Refuse stored forecasts of a core with other settings. They may have started from finer analyses."""
+    if archive.outlook is None:
+        return
+    # Files from before there were a drag and a limit on the winds do not name them. Hardly any analysis meets the limit.
+    settings = dict(dict(drag=0., calm=CALM, courant=COURANT), **archive.outlook_settings)
+    settings.pop("start", None)
+    if settings != core.settings():
         raise ValueError("outlook.npy belongs to another core. Write it again with aerofno.v3.dynamics")
 
 
@@ -449,15 +518,25 @@ def fit_drift(net, archive, ids, count):
     return torch.linalg.solve(gram.to(device), moment).float()
 
 
-def write(core, archive, root, start, stop, batch):
-    """Store the forecasts from the analyses in [start, stop) in outlook.npy. Continue an interrupted run."""
+def write(core, archive, root, start, stop, batch, finer=None):
+    """Store the forecasts from the analyses in [start, stop) in outlook.npy. Continue an interrupted run.
+
+    `finer` is an archive of the same analyses on finer cells, from which a
+    FineCore takes its start.
+    """
     path, settings = root / "outlook.npy", root / "outlook.json"
+    source = archive if finer is None else finer
+    cells = f"{len(source.lat)}x{len(source.lon)} cells"
+    if finer is not None:
+        core.read_finer(finer.lat, len(finer.lon))
     if archive.outlook is None:
         # The file is sparse until the forecasts are written: frames of zeros count as missing.
         np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=archive.state.shape).flush()
-        settings.write_text(json.dumps(core.settings(), indent=2))
+        settings.write_text(json.dumps(dict(core.settings(), start=cells), indent=2))
     else:
         check(core, archive)
+        if archive.outlook_settings.get("start", cells) != cells:
+            raise ValueError("The stored forecasts started from analyses on other cells. Remove outlook.npy first")
     out = np.lib.format.open_memmap(path, mode="r+")
     first, last = archive.time.searchsorted([np.datetime64(start), np.datetime64(stop)])
     device = core.ground.device
@@ -465,20 +544,28 @@ def write(core, archive, root, start, stop, batch):
         block = np.arange(i, min(i + batch, last))
         if out[block, 1].reshape(len(block), -1).all(1).all():
             continue
-        state = torch.from_numpy(np.array(archive.state[block]))
-        if not torch.isfinite(state).all():
+        states = [archive.state[block]]
+        if finer is not None:
+            states.append(finer.state[finer.index(archive.time[block])])
+        states = [torch.from_numpy(np.array(x)).to(device) for x in states]
+        if not all(x.isfinite().all() for x in states):
             raise ValueError("Nonfinite analysis")
-        out[block] = core(state.to(device)).cpu().numpy()
+        out[block] = core(*states).cpu().numpy()
         if (i - first) // batch % 50 == 0:
             print(f"{archive.time[block[-1]]} done", flush=True)
     out.flush()
 
 
 def main():
+    from .scales import make_core  # scales.py builds on this module.
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True, help="ERA5 archive. The forecasts are written into it")
     parser.add_argument("--grid", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True, help="The training configuration, for core_* and period")
+    parser.add_argument("--fine", type=Path, help="Archive of the same analyses on finer cells, to start from")
+    parser.add_argument("--start", help="First analysis. By default the first one of the training period")
+    parser.add_argument("--stop", help="Exclusive. By default the end of the training period")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch", type=int, default=16)
     args = parser.parse_args()
@@ -486,8 +573,9 @@ def main():
     arch, period = cfg["architecture"], cfg["period"]
     archive = Archive(args.data)
     static, _ = load_grid(args.grid, archive.lat, archive.lon)
-    core = Core(archive.lat, len(archive.lon), RELIEF * static[5], arch["core_truncation"], arch["core_step"])
-    write(core.to(args.device), archive, args.data, period["start"], period["validation"], args.batch)
+    core = make_core(arch, archive.lat, len(archive.lon), RELIEF * static[5], load_relief(args.grid))
+    write(core.to(args.device), archive, args.data, args.start or period["start"], args.stop or period["validation"],
+          args.batch, Archive(args.fine) if args.fine else None)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,8 @@ def scores(net, data, issues, leads, settings, blocks):
     error, spread, score = (torch.zeros(len(blocks), len(leads), C, dtype=torch.float64) for _ in range(3))
     for i in issues:
         kept = {k: [] for k in steps}
-        for _, k, fields in trajectories(net, data.batch([i], 0)[0][0], data.time[i], settings):
+        pair, ahead = data.batch([i], 0)[0][0], net.stored_outlook(data, [i])
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, ahead=ahead):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):

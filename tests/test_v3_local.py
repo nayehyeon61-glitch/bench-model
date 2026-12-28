@@ -205,7 +205,7 @@ class Oracle(torch.nn.Module):
         columns = neighbours((np.arange(h) + .5) * 180 / h - 90, w, False)[1]
         self.source = torch.where(torch.arange(h)[:, None] < h // 2, columns[3], columns[4])
 
-    def forward(self, now):
+    def forward(self, now, finer=None):
         return squared(8. + .9 * (transform(now) - 8.).gather(-1, self.source.expand(now.shape)))
 
 

@@ -55,7 +55,7 @@ def test_transforms_return_fields_that_the_truncation_resolves(flat):
     waves[0, :, :, 0] = 0
     spin, spread = waves[:, :1], waves[:, 1:2]
     u, v = flat._winds(spin, spread, flat.east, flat.north, flat.columns)
-    for found, given in zip(flat._curl_and_divergence(u, v), (spin, spread)):
+    for found, given in zip(flat._curl_and_divergence(flat._waves(u), flat._waves(v)), (spin, spread)):
         torch.testing.assert_close(found, given, atol=1e-4, rtol=1e-4)
 
 
@@ -68,6 +68,16 @@ def test_an_atmosphere_in_balance_stays_as_it_is(flat):
         assert change[57:70].abs().max() < 15  # m2/s2, 1.5 m
         assert change[70:].abs().max() < .02  # Pa/s
         assert change[1].abs().max() < 20  # Pa
+
+
+def test_the_ground_slows_the_wind_near_it():
+    rough, now = Core(LAT, W, np.zeros((H, W)), 10, 1800, 86400), atmosphere(wind=10.)
+    before, after = now[0, 31:44, 6:10].mean((1, 2)), rough(now)[0, 31:44, 6:10].mean((1, 2))
+    left = after / before
+    assert (left[:LEVELS.index(600)] - 1).abs().max() < .02
+    assert left[-1] < left[LEVELS.index(850)] < .95
+    # A day is the time scale of the lowest layer. The pressure field pushes the wind on.
+    assert math.exp(-.5) < left[-1] < .75
 
 
 def test_the_wind_carries_vapour_around_the_globe(flat):
@@ -110,11 +120,11 @@ def test_vapour_near_saturation_falls_as_rain_and_warms(flat):
 def test_a_member_does_not_depend_on_the_others(flat):
     calm, windy = atmosphere(wind=20.), atmosphere(wind=-10., vapour=1e-3)
     wild = atmosphere(wind=20.)
-    wild[:, 31:44] *= 40
+    wild[:, 31:44] *= 100
     together = flat(torch.cat((calm, wild, windy)))
     torch.testing.assert_close(together[:1], flat(calm), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(together[2:], flat(windy), rtol=1e-4, atol=1e-4)
-    # Winds of 800 m/s are beyond the time step. The core then forecasts no change.
+    # Winds of 2000 m/s are beyond the time step. The core then forecasts no change.
     assert torch.equal(together[1:2], wild)
 
 
@@ -129,7 +139,8 @@ def test_core_gives_the_same_forecast_on_each_device(flat, device):
 
 
 @pytest.mark.parametrize('bad', [dict(truncation=1), dict(truncation=16), dict(truncation=2.), dict(step=7000),
-                                 dict(step=1700), dict(height=np.zeros((H, 3)))])
+                                 dict(step=1700), dict(drag=60), dict(drag=-1), dict(drag=math.inf),
+                                 dict(height=np.zeros((H, 3)))])
 def test_core_rejects_what_it_cannot_resolve(bad):
     with pytest.raises(ValueError):
         Core(LAT, W, **{**dict(height=np.zeros((H, W)), truncation=10, step=1800), **bad})
@@ -228,7 +239,7 @@ def test_stored_forecasts_replace_the_first_run_of_the_core(weather, monkeypatch
     assert data.stored_outlook([0, 2]) is not None and data.stored_outlook([2, 3]) is None
     calls = []
     core = net.core.forward
-    monkeypatch.setattr(net.core, 'forward', lambda now: calls.append(len(now)) or core(now))
+    monkeypatch.setattr(net.core, 'forward', lambda now, finer=None: calls.append(len(now)) or core(now, finer))
     # Continue where the first run stopped.
     dynamics.write(net.core, data, root, data.time[0], data.time[7], 2)
     assert calls == [2, 2, 1]
@@ -241,6 +252,10 @@ def test_stored_forecasts_replace_the_first_run_of_the_core(weather, monkeypatch
     assert stored == pytest.approx(live, rel=1e-5)
     torch.testing.assert_close(same, gradient, rtol=1e-3, atol=1e-5)
     settings = json.loads((root / 'outlook.json').read_text())
+    # Files of the first version of the core do not name what it lacked.
+    first = {k: v for k, v in settings.items() if k not in ('drag', 'calm', 'courant', 'start')}
+    (root / 'outlook.json').write_text(json.dumps(first))
+    dynamics.check(net.core, Archive(root))
     (root / 'outlook.json').write_text(json.dumps(dict(settings, step=1800.)))
     with pytest.raises(ValueError, match='another core'):
         dynamics.check(net.core, Archive(root))
@@ -278,7 +293,8 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     monkeypatch.setattr(train.dynamics, 'fit_drift', fit('drift'))
     monkeypatch.setattr(train.local, 'fit', fit('local'))
     monkeypatch.setattr(train.cells, 'fit', fit('cells'))
-    args = dict(data=root, config=config, grid=None, atlas=None, mode='joint', device='cpu', tf32=False)
+    args = dict(data=root, config=config, grid=None, atlas=None, relief=None, focus=None, fit_only=False, mode='joint',
+                device='cpu', tf32=False)
     train.run(argparse.Namespace(**args, out=tmp_path / 'with_core', base=tmp_path / 'base.pt'))
     assert fitted == ['drift', 'local', 'cells']
     result = checkpoint.load(tmp_path / 'with_core' / 'model.pt')[0]
@@ -287,9 +303,21 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     # The next run on that model keeps its first guess.
     train.run(argparse.Namespace(**args, out=tmp_path / 'next', base=tmp_path / 'with_core' / 'model.pt'))
     assert len(fitted) == 3
+    # The first guess alone can be fitted, for several trainings from the same start.
+    train.run(argparse.Namespace(**dict(args, fit_only=True), out=tmp_path / 'start', base=tmp_path / 'base.pt'))
+    assert len(fitted) == 6 and not (tmp_path / 'start' / 'history.jsonl').exists()
+    start, stored = checkpoint.load(tmp_path / 'start' / 'model.pt')
+    torch.testing.assert_close(start.lift.weight, net.lift.weight, rtol=0, atol=0)
+    torch.testing.assert_close(start.prior, result.prior, rtol=0, atol=0)
+    assert stored['architecture'] == start.arch and stored['training'] == cfg['training']
+    with pytest.raises(ValueError, match='--fit-only'):
+        train.run(argparse.Namespace(**dict(args, fit_only=True), out=tmp_path / 'never', base=None))
     with pytest.raises(ValueError, match='adapter keeps'):
         train.run(argparse.Namespace(**dict(args, mode='lora'), out=tmp_path / 'adapter', base=tmp_path / 'base.pt'))
-    # Nothing but the core may be new, and it cannot be exchanged.
-    for before, arch in ((net, dict(result.arch, width=16)), (net, net.arch), (result, dict(result.arch, core_step=1800))):
+    # Another core may follow the first one, but nothing else may be new.
+    other = checkpoint.with_core(result, dict(result.arch, core_step=1800))
+    assert other.core.step == 1800
+    torch.testing.assert_close(other.advice.weight, result.advice.weight, rtol=0, atol=0)
+    for before, arch in ((net, dict(result.arch, width=16)), (net, net.arch)):
         with pytest.raises(ValueError, match='architecture differ'):
             checkpoint.with_core(before, arch)

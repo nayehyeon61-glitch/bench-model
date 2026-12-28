@@ -98,9 +98,12 @@ def configure(model,mode):
     if mode not in {'backbone','joint','lora','transfer'}:
         raise ValueError(mode)
     for name,p in model.named_parameters():
+        if name.startswith('twins.'):
+            name=name.split('.',2)[2]
         low=is_adapter(name)
         branch=any(part in name for part in IN_STAGES) or name.startswith(ADDED)
         train=(mode=='joint' or (mode=='lora' and low) or
                (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
-        p.requires_grad_(train)
+        # The estimate of the fine part belongs to the first guess and has a fit of its own.
+        p.requires_grad_(train and not name.startswith('detail.'))
     return [p for p in model.parameters() if p.requires_grad]

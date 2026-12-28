@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import checkpoint
+from . import checkpoint, dynamics
 from .data import Archive, C
 from .predict import trajectories
 from .reference import cases
@@ -40,7 +40,8 @@ def score(net, data, issues, leads, settings, label="", told=None):
     for row, i in enumerate(issues):
         pair = data.batch([i], 0)[0][0]
         kept = {int(k): [] for k in steps}
-        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None):
+        ahead = net.stored_outlook(data, [i])
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):
@@ -69,6 +70,8 @@ def run(args):
     issues = cases(data.time, args.start, args.stop, args.stride, args.block)
     issues = issues[issues >= 1]
     net.to(args.device)
+    if net.core is not None:
+        dynamics.check(net.core, data)
     card = score(net, data, issues, leads, f, args.label or str(args.model))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     card.save(args.out)

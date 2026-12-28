@@ -38,8 +38,10 @@ def layers(net):
 
 def masked_copy(net):
     """A network with the weights of `net` and a mask on every layer that can be pruned."""
+    if net.twins:
+        raise ValueError('Prune the weights of the networks before they are joined')
     twin = SphereForecast(dict(net.arch, sparse=True), net.latitude.cpu().numpy(), net.longitude.cpu().numpy(),
-                          net.static, net.regions, {k: getattr(net, k) for k in checkpoint.STATS})
+                          net.static, net.regions, {k: getattr(net, k) for k in checkpoint.STATS}, net.relief)
     keys = twin.load_state_dict(net.state_dict(), strict=False)
     if keys.unexpected_keys or any(not k.endswith('.mask') for k in keys.missing_keys):
         raise ValueError('The two architectures differ in more than the masks')

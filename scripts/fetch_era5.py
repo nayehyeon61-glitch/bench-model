@@ -24,13 +24,13 @@ CHANNELS = [
 ]
 
 
-def fetch(key, mirror):
+def fetch(key, mirror, url=URL):
     """Read an optional local mirror first. Missing chunks are fatal after retries."""
     if mirror is not None and (mirror / key).is_file():
         return (mirror / key).read_bytes()
     for attempt in range(5):
         try:
-            with urlopen(f"{URL}/{key}", timeout=60) as resp:
+            with urlopen(f"{url}/{key}", timeout=60) as resp:
                 data = resp.read()
                 if resp.status == 200 and len(data) == int(resp.headers.get("Content-Length", len(data))):
                     return data

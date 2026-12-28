@@ -7,12 +7,13 @@ import shutil
 import numpy as np
 import torch
 
-from . import checkpoint
+from . import checkpoint, dynamics
 from .data import Archive, C, DT, LEVELS, channels, clock, validate_coords
 from .noise import Stream
 
 
 def history(path, init=None):
+    """The two analyses that start a forecast, the issue time, the grid, and the archive if there is one."""
     if path.is_dir():
         if init is None:
             raise ValueError('--init required with an archive directory')
@@ -22,7 +23,7 @@ def history(path, init=None):
         if not 0 < i < len(data.time) or data.time[i] != t:
             raise ValueError('Missing issue time or previous analysis')
         pair = data.batch([i], 0)[0][0]
-        return pair, data.time[i], data.lat, data.lon
+        return pair, data.time[i], data.lat, data.lon, data
     if init is not None:
         raise ValueError('A two-frame NPZ already sets the issue time')
     with np.load(path, allow_pickle=False) as z:
@@ -31,12 +32,16 @@ def history(path, init=None):
         if (len(times) != 2 or x.dtype != np.float32 or not np.isfinite(x).all()
                 or x.shape != (2, C, len(lat), len(lon))):
             raise ValueError('Expected two consecutive float32 analyses')
-        return torch.from_numpy(x), times[1], lat, lon
+        return torch.from_numpy(x), times[1], lat, lon, None
 
 
 @torch.no_grad()
-def trajectories(net, pair, issue, settings, intervene=None):
+def trajectories(net, pair, issue, settings, intervene=None, ahead=None):
     """Yield (zero-based member offset, one-based step, CPU physical forecasts).
+
+    ahead [1,83,H,W] is the forecast of the dynamical core from the issue
+    time, where an archive holds it. Only such a stored forecast can have
+    started from analyses on finer cells.
 
     intervene(step, stated) may return (guide, known) for the concepts that
     the members of one batch state at that step. The step is then repeated
@@ -61,6 +66,9 @@ def trajectories(net, pair, issue, settings, intervene=None):
         return torch.Generator(device=device).manual_seed(seed)
 
     first, second = pair.to(device).unbind(0)
+    if net.core is not None:
+        # All members start alike, so the core runs once for the first step.
+        ahead = net.run_core(second[None], phase[1:2]) if ahead is None else ahead.to(device)
     for offset in range(0, members, batch):
         n = min(batch, members-offset)
         # One generator per member, so a member does not depend on the batch size.
@@ -70,9 +78,10 @@ def trajectories(net, pair, issue, settings, intervene=None):
         for k in range(1, steps+1):
             calendar = phase[k-1:k+2].expand(n, -1, -1)
             noise = stream.next()
-            sample, _, stated = net(old, now, calendar, k, noise)
+            core = ahead.expand(n, -1, -1, -1) if k == 1 and ahead is not None else None
+            sample, _, stated = net(old, now, calendar, k, noise, ahead=core)
             if intervene is not None:
-                sample = net(old, now, calendar, k, noise, *intervene(k, stated))[0]
+                sample = net(old, now, calendar, k, noise, *intervene(k, stated), ahead=core)[0]
             pred = net.decode(sample, calendar[:, 2])
             if not torch.isfinite(pred).all():
                 raise FloatingPointError(f'Nonfinite ensemble state at {12*k} h')
@@ -109,7 +118,7 @@ def _update(folder, offset, x, total, keep):
 
 def run(args):
     net, cfg = checkpoint.load(args.model, args.adapter)
-    pair, issue, lat, lon = history(args.input, args.init)
+    pair, issue, lat, lon, data = history(args.input, args.init)
     checkpoint.same_grid(net, lat, lon)
     f = dict(cfg['forecast'])
     for key in ('steps', 'members', 'member_batch', 'seed'):
@@ -128,7 +137,11 @@ def run(args):
     np.savez(root / 'coords.npz', init=issue, time=times, lat=lat, lon=lon,
              names=names, units=units, levels=LEVELS)
     net.to(args.device)
-    for offset, step, fields in trajectories(net, pair, issue, f):
+    ahead = None
+    if data is not None and net.core is not None:
+        dynamics.check(net.core, data)
+        ahead = net.stored_outlook(data, data.index([issue]))
+    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead):
         _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
     meta = dict(issue=str(issue), forecast=f, model_sha256=checkpoint.digest(args.model),
                 adapter_sha256=checkpoint.digest(args.adapter) if args.adapter else None,

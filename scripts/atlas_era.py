@@ -1,7 +1,8 @@
-"""Build native WeatherBench 2 64x32 ERA5 states for 00/12 UTC forecasts.
+"""Build native WeatherBench 2 ERA5 states for 00/12 UTC forecasts, on 64x32 cells or on 128x64.
 
 The fifth channel is the sum of two trailing six-hour accumulations, in metres.
 The output is a NumPy memory-mappable [time,channel,latitude,longitude] array.
+The finer cells are only read by a dynamical core that starts from them.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -13,9 +14,9 @@ from numcodecs import Blosc
 import numpy as np
 
 if __package__:
-    from .fetch_era5 import fetch
+    from .fetch_era5 import URL, fetch
 else:
-    from fetch_era5 import fetch
+    from fetch_era5 import URL, fetch
 
 SURFACE = {"2m_temperature": "K", "mean_sea_level_pressure": "Pa",
            "10m_u_component_of_wind": "m s**-1", "10m_v_component_of_wind": "m s**-1"}
@@ -48,13 +49,16 @@ def channels():
 
 
 class Archive:
-    def __init__(self):
-        self.meta = json.loads(fetch(".zmetadata", None))["metadata"]
+    def __init__(self, columns=64):
+        rows = columns // 2
+        self.url = URL.replace("64x32", f"{columns}x{rows}")
+        self.meta = json.loads(fetch(".zmetadata", None, self.url))["metadata"]
         self.lat = self.coordinate("latitude")
         self.lon = self.coordinate("longitude")
         self.levels = self.coordinate("level")
-        np.testing.assert_allclose(self.lat, np.arange(32)*5.625-87.1875, rtol=0, atol=1e-9)
-        np.testing.assert_allclose(self.lon, np.arange(64)*5.625, rtol=0, atol=1e-9)
+        size = 360 / columns
+        np.testing.assert_allclose(self.lat, (np.arange(rows)+.5)*size-90, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(self.lon, np.arange(columns)*size, rtol=0, atol=1e-9)
         np.testing.assert_array_equal(self.levels, LEVELS)
         if self.meta["time/.zattrs"]["units"] != "hours since 1959-01-01":
             raise ValueError("Unexpected time encoding")
@@ -64,7 +68,7 @@ class Archive:
         for key, unit in VARIABLES.items():
             desc, attrs = self.meta[key+"/.zarray"], self.meta[key+"/.zattrs"]
             dims = ["time"] + (["level"] if key in UPPER else []) + ["longitude", "latitude"]
-            shape = [len(hours)] + ([len(LEVELS)] if key in UPPER else []) + [64, 32]
+            shape = [len(hours)] + ([len(LEVELS)] if key in UPPER else []) + [columns, rows]
             if (attrs["_ARRAY_DIMENSIONS"] != dims or attrs["units"] != unit
                     or desc["shape"] != shape or desc["dtype"] != "<f4"):
                 raise ValueError(f"Unexpected dimensions or units for {key}")
@@ -81,7 +85,7 @@ class Archive:
                 or z["chunks"][1:] != z["shape"][1:]):
             raise ValueError(f"Unsupported Zarr encoding for {name}")
         key = f"{name}/{number}" + ".0" * (len(z["chunks"])-1)
-        block = Blosc().decode(fetch(key, None))
+        block = Blosc().decode(fetch(key, None, self.url))
         return np.frombuffer(block, dtype=z["dtype"]).reshape(z["chunks"])
 
 
@@ -93,7 +97,7 @@ def populate(src, dates, state, workers):
     # Rain must be loaded at 6 h granularity. At an exact chunk boundary its
     # first summand is the last frame of the preceding chunk, including at t0.
     rain_idx = np.arange(idx[0]-1, idx[-1]+1)
-    rain = np.empty((len(rain_idx), 32, 64), dtype=np.float32)
+    rain = np.empty((len(rain_idx), len(src.lat), len(src.lon)), dtype=np.float32)
     tasks = []
     channel = 0
     for key in VARIABLES:
@@ -136,16 +140,16 @@ def load_ram(start="2018-01-01", stop="2021-01-01", workers=8):
     return state, coords
 
 
-def build(out, start="2018-01-01", stop="2021-01-01", workers=8):
+def build(out, start="2018-01-01", stop="2021-01-01", workers=8, columns=64):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     dates = times(start, stop)
     names, units = channels()
-    shape = (len(dates), len(names), 32, 64)
+    shape = (len(dates), len(names), columns // 2, columns)
     required = 4*int(np.prod(shape)) + dates.nbytes + 65536
     if shutil.disk_usage(out).free < required:
         raise OSError(f"Need at least {required} free bytes in {out} for {shape}")
-    src = Archive()
+    src = Archive(columns)
     tmp = out / "state.npy.partial"
     state = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float32, shape=shape)
     populate(src, dates, state, workers)
@@ -164,6 +168,7 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--start", default="2018-01-01", help="Inclusive UTC date/time")
     p.add_argument("--stop", default="2021-01-01", help="Exclusive UTC date/time")
+    p.add_argument("--columns", type=int, choices=(64, 128), default=64, help="Cells per latitude row")
     p.add_argument("--workers", type=int, default=8)
     args = p.parse_args()
-    build(args.out, args.start, args.stop, args.workers)
+    build(args.out, args.start, args.stop, args.workers, args.columns)
