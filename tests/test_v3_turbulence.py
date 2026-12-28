@@ -12,6 +12,8 @@ import torch
 from aerofno.v3 import checkpoint, controller, growth, turbulence
 from aerofno.v3.data import C, LEVELS, clock
 from aerofno.v3.model import SphereForecast
+from aerofno.v3.noise import Stream
+from aerofno.v3.objective import rollout
 from aerofno.v3.physics import Physics
 from aerofno.v3.temporal import TimeLinear, configure
 from aerofno.v3.train import prepare, update, validate_config
@@ -331,3 +333,105 @@ def test_a_network_with_every_part_grows_and_trains_on_each_device(dense, device
     assert all(np.isfinite(float(v)) for v in terms.values())
     changed = {k for k, v in grown.state_dict().items() if not torch.equal(v, before[k])}
     assert {'eddies.rate', 'eddies.near.weight', 'generator.sense.weight'} <= changed
+
+
+def members(net, archive, count=2, seed=0, i=1):
+    frames, phases, _ = archive.batch([i], 1)
+    noise = Stream(net, count, 1, torch.Generator().manual_seed(seed)).next()
+    many = lambda v: v.expand(count, *v.shape[1:])
+    with torch.no_grad():
+        return net(many(frames[:, 0]), many(frames[:, 1]), many(phases), 1, noise)[0]
+
+
+def test_grain_and_rest_change_nothing_until_they_are_trained(dense, tmp_path):
+    net, archive, cfg = dense
+    told = growth.equip(net, signals=3, signs=True)
+    for stage in told.stages:
+        torch.nn.init.normal_(stage.wide.receptors.weight)
+    before, calm = members(told, archive), forecast(told, archive)
+    full = growth.equip(told, grain=2, rest=5)
+    assert full.arch['grain'] == 2 and full.arch['rest'] == 5 and 'rest' in full.trained()
+    assert full.generator.chance.weight.shape == (6, 2 * (1 + 2 * len(Signs.NAMES)))
+    # The same fields reach the old layers, and the new ones are silent.
+    assert torch.equal(members(full, archive), before) and torch.equal(forecast(full, archive), calm)
+    # Copies with weights that chance has transformed: the Generator hears the grains.
+    torch.nn.init.normal_(full.generator.chance.weight)
+    copies = members(full, archive)
+    assert not torch.equal(copies, before)
+    # The rest network adds to them directly.
+    torch.nn.init.normal_(full.rest.amount.weight, std=.1)
+    both = members(full, archive)
+    assert not torch.equal(both, copies)
+    # Without noise there is no chance: the forecast for inspection stays as it was.
+    assert torch.equal(forecast(full, archive), calm)
+    checkpoint.save(tmp_path / 'model.pt', full, dict(cfg, architecture=full.arch), {})
+    again, _ = checkpoint.load(tmp_path / 'model.pt')
+    assert again.arch['grain'] == 2 and torch.equal(members(again, archive), both)
+    frames, phases, _ = archive.batch([1], 1)
+    with pytest.raises(ValueError, match='grain of the cells'):
+        full(frames[:, 0], frames[:, 1], phases, 1, Stream(told, 1, 1).next())
+
+
+def test_members_with_grain_differ_at_the_scale_of_single_cells(dense):
+    net, archive, _ = dense
+    plain = growth.equip(net, signals=3)
+    grainy = growth.equip(plain, grain=2, rest=5)
+    torch.nn.init.normal_(grainy.rest.amount.weight, std=.3)
+
+    def roughness(made):
+        a, b = members(made, archive, seed=3)
+        gap = a - b
+        return ((gap - gap.roll(1, -1)).square().mean() / gap.square().mean()).item()
+
+    # Differences between members that come from smooth fields alone are smooth. Grains make them rough.
+    assert roughness(grainy) > 1.5 * roughness(plain)
+
+
+def test_the_ensemble_loss_reaches_the_grain_and_the_rest(dense):
+    net, archive, cfg = dense
+    full = growth.equip(net, signals=3, signs=True, grain=2, rest=5).train()
+    for stage in full.stages:
+        torch.nn.init.normal_(stage.wide.receptors.weight, std=.1)
+    configure(full, 'joint')
+    rollout(full, archive, [1], 1, cfg, Physics(LEVELS), 2, torch.Generator().manual_seed(0))
+    for weight in (full.generator.chance.weight, full.rest.amount.weight, full.rest.amount.bias):
+        assert weight.grad is not None and weight.grad.abs().sum() > 0
+    # The first layer of the rest network waits for the last one, which starts at zero.
+    assert full.rest.expand.weight.grad is not None and not full.rest.expand.weight.grad.any()
+
+
+def test_a_rest_network_can_read_the_grain_without_a_generator(dense):
+    net, archive, _ = dense
+    alone = growth.equip(net, grain=2, rest=5, signs=True)
+    assert alone.generator is None and alone.signs is not None
+    assert torch.equal(members(alone, archive), members(net, archive))
+    torch.nn.init.normal_(alone.rest.amount.weight, std=.1)
+    assert not torch.equal(members(alone, archive), members(net, archive))
+
+
+@pytest.mark.parametrize('first,then,match', [
+    (dict(), dict(grain=2), 'set grain with signals or rest'), (dict(), dict(rest=5), 'set grain with signals or rest'),
+    (dict(signals=3, grain=2), dict(signs=True), 'before the grain'), (dict(grain=2, rest=5), dict(signals=3), 'before the grain'),
+    (dict(signals=3, grain=2), dict(grain=4), 'already')])
+def test_grain_needs_a_reader_and_parts_in_their_order(dense, first, then, match):
+    net, *_ = dense
+    made = growth.equip(net, **first) if first else net
+    with pytest.raises(ValueError, match=match):
+        growth.equip(made, **then)
+
+
+def test_the_controller_gives_all_networks_the_grain_of_one(dense):
+    net, archive, _ = dense
+    told = growth.equip(net, signals=3)
+    for stage in told.stages:
+        torch.nn.init.normal_(stage.wide.receptors.weight)
+    grainy = growth.equip(told, grain=2, rest=5)
+    torch.nn.init.normal_(grainy.rest.amount.weight, std=.1)
+    both = controller.join([net, grainy])
+    assert both.arch['networks'] == 2 and both.arch['grain'] == 2 and both.arch['rest'] == 5
+    frames, phases, _ = archive.batch([1], 1)
+    noise = Stream(both, 1, 1, torch.Generator().manual_seed(0)).next()
+    with torch.no_grad():
+        first, second = both.separate(frames[:, 0], frames[:, 1], phases, 1, noise)
+        torch.testing.assert_close(first, net(frames[:, 0], frames[:, 1], phases, 1, noise[:, :net.field.count])[0])
+        torch.testing.assert_close(second, grainy(frames[:, 0], frames[:, 1], phases, 1, noise)[0])

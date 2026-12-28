@@ -125,22 +125,40 @@ class Memory(nn.Module):
 class Stream:
     """Noise for one rollout: call next() once per forecast step, in order.
 
-    A network without memory gets independent fields at every step.
+    A network without memory gets independent fields at every step. A network
+    with `grain` gets that many more channels after the fields, with a value
+    of their own for every cell and step: chance at the scale of single
+    cells, which no smooth field holds and which does not outlive a step.
+    A network with a flow gets its `chance` channels after those, of the same
+    kind: the flow carries them to a fine part inside the cells.
     """
 
     def __init__(self, net, members, steps, generator=None):
         self.field, self.memory = net.field, net.memory
+        self.cells, self.shape = net.grain + net.chance, tuple(net.shape)
         self.members, self.generator, self.steps = members, generator, steps
         self.draws = []
 
-    def next(self):
-        step = len(self.draws)
-        if step >= self.steps:
-            raise ValueError("The stream was created for fewer steps")
-        self.draws.append(self.field.white(self.members, self.generator))
+    def _cells(self, like):
+        shape = (self.cells, *self.shape)
+        if isinstance(self.members, int):
+            return torch.randn((self.members, *shape), generator=self.generator, device=like.device, dtype=like.dtype)
+        return torch.stack([torch.randn(shape, generator=g, device=like.device, dtype=like.dtype)
+                            for g in self.members])
+
+    def _fields(self):
+        step = len(self.draws) - 1
         if step == 0 or self.memory is None:
             return self.field(self.draws[step])
         # Rebuild the small factor at every step: a training rollout backpropagates
         # in several windows, and each one needs its own graph to the memory.
         weights = self.memory(self.steps)[:, step, :step + 1]
         return self.field(torch.einsum("ks,snkmlr->nkmlr", weights, torch.stack(self.draws)))
+
+    def next(self):
+        step = len(self.draws)
+        if step >= self.steps:
+            raise ValueError("The stream was created for fewer steps")
+        self.draws.append(self.field.white(self.members, self.generator))
+        fields = self._fields()
+        return torch.cat((fields, self._cells(fields)), 1) if self.cells else fields

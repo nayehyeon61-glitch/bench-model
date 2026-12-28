@@ -56,6 +56,8 @@ def errors(net, data, issues, leads, settings, known=None):
         pair, ahead = data.batch([i], 0)[0][0], None
         if known is None:
             ahead = net.stored_outlook(data, [i])
+            if net.fine and ahead is not None:
+                raise ValueError("This script does not read analyses on finer cells, which the Generator of this model needs")
         else:
             phase = clock(data.time[i] + np.arange(-1, 1) * DT).to(net.area)
             pair = net.decode(net.encode(pair.to(net.area), phase) * known.to(net.area), phase).float()

@@ -12,9 +12,10 @@ from ..atlas_sphere import SphericalOperator, Trajectory
 from ..quarter import RingKernel, algebraic, symmetric
 from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
-from .data import C, LEVELS, RELIEF, _axes, channels
+from .data import C, LEVELS, RELIEF, _axes, channels, clock
 from .detail import Detail, halves
-from .experts import Generator, HierarchicalMoE, Modulation, WideLayer
+from .flow import NUMBERS, Flow
+from .experts import Addition, Generator, HierarchicalMoE, Modulation, Rest, WideLayer
 from .links import Links, blocks
 from .local import LocalPropagator, geocyclic
 from .noise import Memory, SphereNoise
@@ -144,6 +145,33 @@ class SphereForecast(nn.Module):
     active the processes are that make turbulence, at the start and in the
     first guess of the end.
 
+    With `grain` above zero every member of an ensemble draws that many random
+    values for every cell and step. The Generator reads them, so the members
+    are copies of one network whose weights chance has transformed cell by
+    cell, and they differ at the scale of the grid, where the smooth noise
+    fields have no power. With `rest` above zero a network of that many
+    features adds, from the same grains, the spread that these copies leave
+    unexplained (aerofno.v3.experts.Rest).
+
+    With `extra` above zero the forecast has one more term of that many hidden
+    units, which reads the latent field before the readout, the inputs of the
+    trunk and the signs. A search that is rewarded for the error it explains
+    on days that trained nothing generates its weights (aerofno.v3.meta).
+
+    With `core_flow` above zero, a velocity network of that width, every
+    member draws the fine part inside the cells that the estimate of
+    `core_detail` leaves open, from its law given the cell means
+    (aerofno.v3.flow), and its core starts from that draw. This applies from
+    the second step on. At the issue time an archive holds the forecast of
+    the core from the analysis of the fine part, which leaves nothing to draw.
+
+    With `fine` the Generator is told the fine part from which the core
+    started, beyond the estimate: at the issue time what the analysis on
+    finer cells holds (`inside`), afterwards what the flow drew for the
+    member. So the network that a member passes through in a cell is made
+    for the fine part of that cell, which is the truth once and a sample of
+    its law from then on.
+
     With `eddies` above zero that many channels carry the small scales of the
     latent field, those beyond total wavenumber `eddy_degree`, through the 12
     hours in `eddy_steps` short steps, between stages B and C.
@@ -192,7 +220,7 @@ class SphereForecast(nn.Module):
         self.register_buffer('tilt',torch.as_tensor(lat,dtype=torch.float32).deg2rad().sin()[:,None]
                              .expand(h,w).contiguous(),persistent=False)
         self.seasonal=cfg['seasonal_routing']
-        self.guess=self.local=self.cells=self.core=self.detail=None
+        self.guess=self.local=self.cells=self.core=self.detail=self.flow=None
         self.register_buffer('relief',None)
 
         linear=partial(TimeLinear,rank=cfg['rank'],alpha=cfg['alpha'],knot_hours=cfg['knot_hours'])
@@ -297,15 +325,34 @@ class SphereForecast(nn.Module):
                 raise ValueError('core_detail estimates what a core beyond the grid starts from: raise core_truncation')
             self.core.read_finer(halves(lat),2*w)
             self.detail=Detail(lat,w,cfg['core_detail']).requires_grad_(False)
-        self.generator=self.signs=self.eddies=None
+        if cfg['core_flow']:
+            if self.detail is None:
+                raise ValueError('core_flow draws what the estimate of the fine part leaves: set core_detail')
+            self.flow=Flow(h,self.detail.known,cfg['core_flow']).requires_grad_(False)
+        # Channels of chance per cell that the noise carries for the flow, after the fields and the grain.
+        self.chance=NUMBERS if self.flow is not None else 0
+        self.generator=self.signs=self.eddies=self.rest=self.extra=None
+        self.grain=cfg['grain']
+        # Whether the Generator is told the fine part inside the cells.
+        self.fine=bool(cfg['fine'])
+        if self.fine and not (cfg['signals'] and self.detail is not None):
+            raise ValueError('fine tells the Generator the fine part inside the cells: set signals and core_detail')
+        if bool(self.grain)!=bool(cfg['signals'] or cfg['rest']) and (self.grain or cfg['rest']):
+            raise ValueError('The grain of chance is read by the Generator or the rest network: set grain with signals or rest')
         if cfg['signs']:
-            if not cfg['signals']:
-                raise ValueError('The signs of turbulence speak to the Generator: set signals')
+            if not (cfg['signals'] or cfg['rest'] or cfg['extra']):
+                raise ValueError('The signs of turbulence speak to the Generator, the rest network or an added term: '
+                                 'set signals, rest or extra')
             self.signs=Signs(lat,w,RELIEF*self.static[5])
+        if cfg['extra']:
+            self.extra=Addition(d+2*C+14+4*len(Signs.NAMES)*bool(cfg['signs']),C,cfg['extra'])
+        if cfg['rest']:
+            self.rest=Rest(d,C,self.grain,2*len(Signs.NAMES) if cfg['signs'] else 0,cfg['rest'])
         if cfg['signals']:
             if not self.stages[0].dense:
                 raise ValueError("signals reach the hidden units of the 'dense' trunk")
-            self.generator=Generator(d,cfg['signals'],linear,2*len(Signs.NAMES) if cfg['signs'] else 0)
+            self.generator=Generator(d,cfg['signals'],linear,2*len(Signs.NAMES) if cfg['signs'] else 0,self.grain,
+                                     NUMBERS if cfg['fine'] else 0)
         if cfg['eddies']:
             if self.loops>1:
                 raise ValueError('The eddies are carried between the stages B and C, which must run once')
@@ -320,7 +367,7 @@ class SphereForecast(nn.Module):
     def trained(self):
         """Names of the submodules that every network of a blend has for itself. They share the memory of the noise."""
         return [name for name,part in self.named_children()
-                if name not in ('memory','twins','detail') and next(part.parameters(),None) is not None]
+                if name not in ('memory','twins','detail','flow') and next(part.parameters(),None) is not None]
 
     @torch.no_grad()
     def install(self,fitted):
@@ -380,26 +427,80 @@ class SphereForecast(nn.Module):
         ahead=archive.stored_outlook(ids)
         return None if ahead is None else ahead.to(self.area.device)
 
-    @torch.no_grad()
-    def run_core(self,now,season):
-        """Physical forecast of the core from the state now, whose calendar terms are season.
+    def stored_inside(self,archive,finer,ids):
+        """What the analyses `ids` hold inside the cells beyond the estimate, or None.
 
-        Of the scales inside the cells it knows what the detail module estimates, if there is one.
+        finer is an archive of the same analyses on cells of half the size,
+        from which the stored forecasts of the core in `archive` started. The
+        result is None for a network whose Generator does not read the fine
+        part. One that does must be given the archive.
         """
-        start=None if self.detail is None else self.detail.start(self.core,now,self.encode(now,season),season)
-        return self.core(now,start)
+        if not self.fine:
+            return None
+        if finer is None:
+            raise ValueError('The Generator of this network reads the fine part inside the cells: '
+                             'it needs the analyses on finer cells (--fine)')
+        if (archive.outlook_settings or {}).get('start')!=f'{len(finer.lat)}x{len(finer.lon)} cells':
+            raise ValueError('The stored forecasts of the core did not start from these analyses on finer cells')
+        ids,device=np.atleast_1d(ids),self.area.device
+        now=torch.from_numpy(np.array(archive.state[ids])).to(device)
+        whole=torch.from_numpy(np.array(finer.state[finer.index(archive.time[ids])])).to(device)
+        return self.inside(now,clock(archive.time[ids]).to(device),whole)
 
-    def outlook(self,now,calendar,ahead=None):
+    @torch.no_grad()
+    def started(self,now,season,chance=None):
+        """Physical forecast of the core from the state now, whose calendar terms are season, and what was drawn for its start.
+
+        Of the scales inside the cells the core knows what the detail module
+        estimates, if there is one. With chance [B,H,W,N] and a flow, every
+        state also gets a draw of what the estimate leaves, so that members
+        with the same cell means start the core from different fine parts.
+        The draw [B,H,W,N] is returned in units of the size of its numbers,
+        or None if nothing was drawn.
+        """
+        if self.detail is None:
+            return self.core(now,None),None
+        numbers,known=self.detail.estimate(self.encode(now,season).float(),season)
+        drawn=None
+        if self.flow is not None and chance is not None:
+            drawn=self.flow(chance,known)
+            numbers=numbers+drawn
+        return self.core(now,self.detail.start(self.core,now,numbers)),drawn
+
+    def run_core(self,now,season,chance=None):
+        """The forecast of the core alone, as `started` gives it."""
+        return self.started(now,season,chance)[0]
+
+    @torch.no_grad()
+    def inside(self,now,season,finer):
+        """What an analysis on finer cells holds inside the cells beyond the estimate of the fine part.
+
+        finer [B,83,2H,2W] is the state now on cells of half the size. The
+        result [B,H,W,N] is in units of the size of the numbers, like a draw
+        of the flow, which stands in for it where no analysis exists.
+        """
+        if self.detail is None:
+            raise ValueError('Only a network with core_detail describes the inside of its cells')
+        with torch.autocast(now.device.type,enabled=False):
+            fine=finer[:,5:5+NUMBERS//3].float()-self.core.smooth(now.float())
+            true=self.detail.split(fine).permute(0,2,3,1)/self.detail.size
+            return true-self.detail.estimate(self.encode(now,season).float(),season)[0]
+
+    def encoded_outlook(self,ahead,calendar):
+        """The physical forecast of the core in encoded coordinates, less its mean error."""
+        return self.encode(ahead,calendar[:,2])-(calendar[:,2]@self.drift).view_as(ahead)
+
+    def outlook(self,now,calendar,ahead=None,chance=None):
         """Encoded forecast of the core less its mean error, or None without a core.
 
         ahead is the physical forecast of the core from the state now, where
-        that is known already.
+        that is known already. Otherwise the core runs, with chance if given.
         """
         if self.core is None:
             return None
         with torch.no_grad():
-            ahead=self.run_core(now,calendar[:,1]) if ahead is None else ahead
-            return self.encode(ahead,calendar[:,2])-(calendar[:,2]@self.drift).view_as(now)
+            ahead=self.run_core(now,calendar[:,1],chance) if ahead is None else ahead
+            return self.encoded_outlook(ahead,calendar)
 
     def _local_inputs(self,old,now,calendar,x,dx,guess,outlook=None):
         def follow(forecast):
@@ -475,7 +576,7 @@ class SphereForecast(nn.Module):
             return checkpoint(part.stages[i],*args,use_reentrant=False)
         return part.stages[i](*args)
 
-    def forward(self,old,now,calendar,lead,noise=None,guide=None,known=None,ahead=None):
+    def forward(self,old,now,calendar,lead,noise=None,guide=None,known=None,ahead=None,inside=None):
         """Return the encoded sample [B,83,H,W], the expert balance loss and the concepts.
 
         noise is [B,K,H,W] from aerofno.v3.noise.Stream. Without it the
@@ -484,32 +585,43 @@ class SphereForecast(nn.Module):
         None without a concept layer. Where the boolean known [B,12,n] is
         true, the later stages are told guide [B,12,n] instead. ahead is
         the forecast of the dynamical core from the state now, if it is known.
+        inside [B,H,W,N] is what an analysis on finer cells holds beyond the
+        estimate of the fine part (see `inside`), for a network whose
+        Generator reads it: give it with the `ahead` that started from that
+        analysis. Where the core starts here instead, the Generator reads
+        what the flow drew for the member, or zeros if nothing was drawn.
         """
         if (old.shape!=now.shape or now.ndim!=4 or now.shape[1:]!=(C,*self.shape)
                 or calendar.shape!=(len(now),3,8)):
             raise ValueError('Expected two [B,83,H,W] states and [B,3,8] calendar')
         if noise is not None:
-            if noise.shape!=(len(now),self.field.count,*self.shape):
-                raise ValueError('Expected one [K,H,W] noise stack per state')
+            if noise.shape!=(len(now),self.field.count+self.grain+self.chance,*self.shape):
+                raise ValueError('Expected one [K,H,W] noise stack per state, with the grain of the cells and the '
+                                 'chance of the flow after the fields')
             noise=noise.permute(0,2,3,1)
         if (guide is None)!=(known is None) or (guide is not None and not self.named):
             raise ValueError('guide and known go together and need a concept layer')
         if guide is not None and not (guide.shape==known.shape==(len(now),12,len(self.named))
                                       and known.dtype==torch.bool):
             raise ValueError('Expected guide and boolean known of shape [B,12,concepts]')
-        first,added,loss,stated=self._run(old,now,calendar,lead,noise,guide,known,ahead)
+        first,added,loss,stated=self._run(old,now,calendar,lead,noise,guide,known,ahead,inside)
         blend=added[0] if len(added)==1 else sum(part*delta for part,delta in zip(self.share,added))
         return first+self.prior*blend,loss,stated
 
-    def separate(self,old,now,calendar,lead,noise=None,ahead=None):
+    def separate(self,old,now,calendar,lead,noise=None,ahead=None,inside=None):
         """The forecast of every network by itself [networks,B,83,H,W]."""
         if noise is not None:
             noise=noise.permute(0,2,3,1)
-        first,added,_,_=self._run(old,now,calendar,lead,noise,None,None,ahead)
+        first,added,_,_=self._run(old,now,calendar,lead,noise,None,None,ahead,inside)
         return first+self.prior*torch.stack(added)
 
-    def _run(self,old,now,calendar,lead,noise,guide,known,ahead):
+    def _run(self,old,now,calendar,lead,noise,guide,known,ahead,inside=None):
         """The first guess, what every network adds to it in units of `prior`, the balance loss and the concepts."""
+        if inside is not None and (not self.fine or ahead is None or inside.shape!=(len(now),*self.shape,NUMBERS)):
+            raise ValueError('inside [B,H,W,N] goes with ahead and is read by a Generator with fine')
+        if self.fine and ahead is not None and inside is None:
+            raise ValueError('A Generator with fine must be told the inside of the cells from which ahead started '
+                             '(SphereForecast.stored_inside)')
         current=transform(now)
         x=(current-self.climate(calendar[:,1]))/self.scale
         dx=x-self.encode(old,calendar[:,0])
@@ -519,10 +631,24 @@ class SphereForecast(nn.Module):
         half=partial(torch.autocast,now.device.type,dtype=torch.bfloat16)
         networks=(self,*self.twins)
         added=[]
+        grain=chance=None
+        if noise is not None and (self.grain or self.chance):
+            noise,grain,chance=noise.split((self.field.count,self.grain,self.chance),-1)
+            grain,chance=(grain if self.grain else None),(chance if self.chance else None)
         with half(enabled=self.half):
             lifted=[part.lift(z.permute(0,2,3,1),lead).float() for part in networks]
             with half(enabled=False):
-                outlook=self.outlook(now,calendar,ahead)
+                outlook=None
+                if self.core is not None:
+                    with torch.no_grad():
+                        if ahead is None:
+                            # The core starts here, from a fine part that may be a draw of this member.
+                            ahead,inside=self.started(now,calendar[:,1],chance)
+                        outlook=self.encoded_outlook(ahead,calendar)
+                fine=None
+                if self.fine:
+                    fine=(now.new_zeros(len(now),*self.shape,NUMBERS) if inside is None
+                          else inside.to(now.dtype).clamp(-6,6))
                 first,change,delta=self._guess(old,now,calendar,x,dx,outlook)
                 expected=signs=None
                 if self.signs is not None or self.eddies is not None:
@@ -541,7 +667,7 @@ class SphereForecast(nn.Module):
                     h=h+part.advice(gap.permute(0,2,3,1),lead)
                 if noise is not None:
                     h=h+part.stir(noise,lead)
-                signals=part.generator(h,lead,signs) if self.generator is not None else None
+                signals=part.generator(h,lead,signs,grain,fine) if self.generator is not None else None
                 h,loss_a=self._stage(part,0,h,lead,season,noise,signals)
                 with half(enabled=False):
                     waves=part.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
@@ -582,6 +708,14 @@ class SphereForecast(nn.Module):
                     hidden=hidden+part.spark(noise,lead)
                 hidden=activation(hidden)
                 with half(enabled=False):
-                    added.append(readout(hidden.float(),lead).permute(0,3,1,2))
+                    out=readout(hidden.float(),lead).permute(0,3,1,2)
+                    if grain is not None and self.rest is not None:
+                        out=out+part.rest(h.float(),grain.float(),signs)
+                    if self.extra is not None:
+                        seen=[norm(h).float(),z.permute(0,2,3,1)]
+                        if signs is not None:
+                            seen+=[signs,signs.abs()]
+                        out=out+part.extra(torch.cat(seen,-1))
+                    added.append(out)
                 balance=balance+(loss_a+loss_b+loss_c+loss_d)*.25/len(networks)
         return first,added,balance,stated

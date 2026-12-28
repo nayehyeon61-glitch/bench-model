@@ -75,12 +75,13 @@ def matched(nets):
     """All networks of several models one by one, in one shape.
 
     Idle units make every one as wide as the widest. Those without a
-    Generator, its signs or the eddies of the others get such parts, which
-    have no effect yet.
+    Generator, its signs, the eddies, the grain, the rest network, the extra
+    term or the Generator's knowledge of the fine part of the others get
+    such parts, which have no effect yet.
     """
     single = [build(net, [layers]) for net in nets for layers in sets(net)]
     parts = {}
-    for name in ('signals', 'signs', 'eddies'):
+    for name in ('signals', 'signs', 'eddies', 'grain', 'rest', 'extra', 'fine'):
         having = next((net.arch for net in single if net.arch[name]), None)
         if having is not None:
             keys = [k for k in having if k == name or name == 'eddies' and k.startswith('eddy_')]
@@ -291,6 +292,9 @@ def run(args):
         raise ValueError('Expected positive counts, widths and weights')
     loaded = [checkpoint.load(path) for path in (args.base, *args.join)]
     nets, cfg = [net for net, _ in loaded], loaded[0][1]
+    if any(net.fine for net in nets):
+        raise ValueError('The controller does not read analyses on finer cells, which a Generator with fine is told '
+                         'about: let the controller work first, then give the networks that part (aerofno.v3.growth)')
     recipe = json.loads(args.config.read_text()) if args.config else cfg
     free = dict(networks=1, hidden=0)
     if args.rounds and {**recipe['architecture'], **free} != {**cfg['architecture'], **free}:

@@ -164,7 +164,7 @@ def test_a_grown_network_goes_on_training(tissue, tmp_path):
     checkpoint.save(tmp_path / 'base.pt', net, dict(cfg, architecture=net.arch), {})
     config.write_text(json.dumps(cfg))
     args = dict(data=tmp_path, base=tmp_path / 'base.pt', config=config, device='cpu')
-    sizes = dict(divide=6, limit=82, signals=3, signs=False, eddies=0, cases=3, tokens=32)
+    sizes = dict(divide=6, limit=82, signals=3, signs=False, eddies=0, grain=0, rest=0, fine=False, cases=3, tokens=32)
     # Three starts are too few for two halves of batches of four.
     with pytest.raises(ValueError, match='two batches'):
         growth.run(argparse.Namespace(**args, **sizes, out=tmp_path / 'grown'))

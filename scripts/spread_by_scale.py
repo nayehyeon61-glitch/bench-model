@@ -65,6 +65,8 @@ def scores(net, data, issues, leads, settings, blocks):
     for i in issues:
         kept = {k: [] for k in steps}
         pair, ahead = data.batch([i], 0)[0][0], net.stored_outlook(data, [i])
+        if net.fine and ahead is not None:
+            raise ValueError("This script does not read analyses on finer cells, which the Generator of this model needs")
         for _, k, fields in trajectories(net, pair, data.time[i], settings, ahead=ahead):
             if k in kept:
                 kept[k].append(fields)

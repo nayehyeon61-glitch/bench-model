@@ -104,6 +104,7 @@ def test_stream_reproduces_the_lagged_correlation_between_steps():
     class Net:
         field = SphereNoise(centered(8), 16, 3, [3000., 0.])
         memory = Memory(2, 2)
+        grain, chance, shape = 0, 0, (8, 16)
 
     with torch.no_grad():
         Net.memory.white.copy_(torch.tensor([-1.5, 1.]))
@@ -117,3 +118,32 @@ def test_stream_reproduces_the_lagged_correlation_between_steps():
         assert steps[2][:, k].var().item() == pytest.approx(1., abs=.05)
     with pytest.raises(ValueError):
         stream.next()
+
+
+def test_stream_gives_every_cell_grains_of_its_own_after_the_fields():
+    class Net:
+        field = SphereNoise(centered(8), 16, 3, [3000., 0.])
+        memory = Memory(2, 2)
+        grain, chance, shape = 0, 0, (8, 16)
+
+    class Grainy(Net):
+        grain = 3
+
+    smooth = Stream(Net, 2000, 2, torch.Generator().manual_seed(4)).next()
+    stream = Stream(Grainy, 2000, 2, torch.Generator().manual_seed(4))
+    first, second = stream.next(), stream.next()
+    assert first.shape == (2000, 5, 8, 16)
+    # The fields are those of a network without grain. The grains follow them.
+    torch.testing.assert_close(first[:, :2], smooth)
+    grains = first[:, 2:]
+    assert grains.var(0).mean().item() == pytest.approx(1., abs=.03)
+    # White in space, between the grains and from step to step, unlike the smooth field beside them.
+    assert abs((grains * grains.roll(1, -1)).mean().item()) < .02
+    assert abs((grains[:, 0] * grains[:, 1]).mean().item()) < .02
+    assert abs((grains * second[:, 2:]).mean().item()) < .02
+    assert (first[:, 0] * first[:, 0].roll(1, -1)).mean().item() > .5
+    # Every member follows its own generator, whatever the batch.
+    seeds = lambda: [torch.Generator().manual_seed(s) for s in (1, 2, 3)]
+    together = Stream(Grainy, seeds(), 1).next()
+    alone = Stream(Grainy, seeds()[1:2], 1).next()
+    torch.testing.assert_close(alone[0], together[1])

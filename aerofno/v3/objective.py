@@ -70,7 +70,7 @@ def _target(archive, ids, device, masking):
     return torch.from_numpy(x).to(device), ps
 
 
-def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None, focus=None):
+def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None, focus=None, finer=None):
     """One batch. In training mode accumulate gradients, never step the optimizer.
 
     Exactly two analyses initialize every member. Each member then follows its
@@ -91,6 +91,11 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
 
     focus [H,W] multiplies the area of the cells in the scores, for a network
     that the controller wants to be best in a part of the globe.
+
+    finer is an archive of the same analyses on cells of half the size. A
+    network whose Generator reads the fine part inside the cells is told
+    from it what the issue time holds there. Later steps have no analysis:
+    the members draw.
     """
     training = net.training
     if training and (physics is None or not torch.is_grad_enabled()):
@@ -116,8 +121,13 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     stream = Stream(net, len(ids)*m, steps, generator)
     # Forecasts of the dynamical core from the analyses may be stored. All members start alike.
     ahead = net.stored_outlook(archive, ids)
+    inside = None
     if ahead is not None:
         ahead = ahead.repeat_interleave(m, 0)
+        # The stored forecasts started from the analysis of the fine part, so that is what the first step knows.
+        inside = net.stored_inside(archive, finer, ids)
+        if inside is not None:
+            inside = inside.repeat_interleave(m, 0)
     # Scores are in units of the spread of damped persistence, not of net.prior, so that
     # runs with different first guesses optimize and report the same quantity.
     channel = channel_weights(cfg).to(device) / net.innovation.flatten()
@@ -138,7 +148,8 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
             known = torch.rand(truth.shape, generator=generator, device=device) < teach
             told = (truth.repeat_interleave(m, 0), known.repeat_interleave(m, 0))
         noise = None if silent else stream.next()
-        sample, balance, stated = net(old, now, calendar, k, noise, *told, ahead=ahead if k == 1 else None)
+        sample, balance, stated = net(old, now, calendar, k, noise, *told, ahead=ahead if k == 1 else None,
+                                      inside=inside if k == 1 else None)
         pred = net.decode(sample, calendar[:, 2])
         grouped = sample.unflatten(0, (len(ids), m)).transpose(0, 1)
         score = ensemble_score(grouped, encoded, counted, channel, fair).mean()
@@ -166,7 +177,7 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
 
 
 @torch.no_grad()
-def validate(net, archive, cases, steps, cfg):
+def validate(net, archive, cases, steps, cfg, finer=None):
     """Fixed, held-out starts and fixed noise. Selection never uses test data."""
     net.eval()
     t = cfg['training']
@@ -174,7 +185,8 @@ def validate(net, archive, cases, steps, cfg):
     curves = []
     for j, i in enumerate(cases):
         rng = torch.Generator(device=device).manual_seed(t['seed'] + j)
-        curves.append(rollout(net, archive, [i], steps, cfg, members=t['validation_members'], generator=rng)[1])
+        curves.append(rollout(net, archive, [i], steps, cfg, members=t['validation_members'], generator=rng,
+                              finer=finer)[1])
     per_lead = torch.stack(curves).mean(0)
     if not per_lead.isfinite().all():
         raise FloatingPointError('Nonfinite validation CRPS')

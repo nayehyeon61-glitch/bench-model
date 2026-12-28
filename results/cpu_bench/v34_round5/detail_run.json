@@ -1,0 +1,180 @@
+{
+  "config": {
+    "architecture": {
+      "concepts": [],
+      "sparse": false,
+      "loops": 1,
+      "trunk": "dense",
+      "precision": "bf16",
+      "local_kernel": 5,
+      "local_components": 32,
+      "local_passes": 3,
+      "cell_components": 24,
+      "cell_around": 6,
+      "links": 0,
+      "places": 0,
+      "core_truncation": 63,
+      "core_step": 1200,
+      "core_drag": 86400,
+      "networks": 1,
+      "width": 256,
+      "degree": 10,
+      "harmonics": 16,
+      "modes": 12,
+      "groups": 4,
+      "experts": 4,
+      "top_groups": 2,
+      "top_experts": 2,
+      "hidden": 1024,
+      "chunk": 4096,
+      "checkpoint_stages": false,
+      "rank": 8,
+      "alpha": 8.0,
+      "knot_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        240,
+        360
+      ],
+      "noise_degree": 24,
+      "noise_lengths_km": [
+        5000,
+        2500,
+        1250,
+        0
+      ],
+      "noise_pairs": 6,
+      "propagator_degree": 20,
+      "propagator_modes": 256,
+      "seasonal_routing": true,
+      "core_detail": 512
+    },
+    "period": {
+      "start": "2010-01-01T00",
+      "validation": "2019-01-01T00",
+      "stop": "2020-01-01T00"
+    },
+    "training": {
+      "seed": 5001,
+      "batch": 1,
+      "members": 2,
+      "fairness": 0.95,
+      "optimizer": "muon",
+      "lr": 0.00015,
+      "muon_lr": 0.003,
+      "lr_floor": 0.1,
+      "warmup": 20,
+      "weight_decay": 0.005,
+      "grad_clip": 1.0,
+      "sharpness": 0.0,
+      "concept_teacher": 0.0,
+      "detach_every": 2,
+      "validation_cases": 8,
+      "validation_members": 4,
+      "normalization_frames": 1024,
+      "climatology": "harmonic",
+      "propagator_frames": 8192,
+      "local_frames": 1643,
+      "cell_frames": 6573,
+      "extend_knots": true,
+      "pool_factors": [
+        2,
+        4
+      ],
+      "curriculum": [
+        {
+          "steps": 2,
+          "updates": 900
+        },
+        {
+          "steps": 4,
+          "updates": 500
+        },
+        {
+          "steps": 8,
+          "updates": 200
+        },
+        {
+          "steps": 30,
+          "updates": 20
+        }
+      ],
+      "check_every": 10000,
+      "lead_weights": {
+        "12": 1.0,
+        "24": 1.0,
+        "48": 1.0,
+        "72": 1.0,
+        "120": 1.0,
+        "240": 1.0,
+        "360": 1.0
+      },
+      "other_lead_weight": 0.25,
+      "detail_updates": 6000
+    },
+    "loss_channels": "graphcast",
+    "loss": {
+      "pooled": 0.25,
+      "balance": 0.001,
+      "concept": 0.25,
+      "mass": 0.001,
+      "water": 0.001,
+      "energy": 0.001,
+      "hydrostatic": 0.001
+    },
+    "forecast": {
+      "steps": 30,
+      "members": 50,
+      "member_batch": 10,
+      "seed": 1572
+    }
+  },
+  "mode": "joint",
+  "source": "runs/r5/base.pt",
+  "sha256": "33e564d5573ddd60bf1ff2520702d05339d4e59a13eefc60bf120a6934ebeb8b",
+  "shape": [
+    32,
+    64
+  ],
+  "trainable": 4935095,
+  "total": 6736506,
+  "surface_mask": false,
+  "focus": null,
+  "propagator": null,
+  "local": null,
+  "cells": null,
+  "detail": {
+    "updates": 6000,
+    "fitted_starts": 5914,
+    "selection_starts": 631,
+    "explained_by_regression": {
+      "temperature": 0.1826,
+      "humidity": 0.0647,
+      "eastward_wind": 0.3475,
+      "northward_wind": 0.2493,
+      "geopotential": 0.3813
+    },
+    "explained": {
+      "temperature": 0.3384,
+      "humidity": 0.1802,
+      "eastward_wind": 0.4258,
+      "northward_wind": 0.3044,
+      "geopotential": 0.5472
+    }
+  },
+  "device": "cpu",
+  "accelerator": null,
+  "validation_inits": [
+    "2019-01-01T12",
+    "2019-02-20T00",
+    "2019-04-11T00",
+    "2019-05-31T00",
+    "2019-07-19T12",
+    "2019-09-07T12",
+    "2019-10-27T12",
+    "2019-12-16T12"
+  ]
+}

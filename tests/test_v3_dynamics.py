@@ -293,7 +293,7 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     monkeypatch.setattr(train.dynamics, 'fit_drift', fit('drift'))
     monkeypatch.setattr(train.local, 'fit', fit('local'))
     monkeypatch.setattr(train.cells, 'fit', fit('cells'))
-    args = dict(data=root, config=config, grid=None, atlas=None, relief=None, focus=None, fit_only=False, mode='joint',
+    args = dict(data=root, config=config, grid=None, atlas=None, relief=None, fine=None, focus=None, fit_only=False, mode='joint',
                 device='cpu', tf32=False)
     train.run(argparse.Namespace(**args, out=tmp_path / 'with_core', base=tmp_path / 'base.pt'))
     assert fitted == ['drift', 'local', 'cells']

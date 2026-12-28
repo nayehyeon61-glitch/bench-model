@@ -16,7 +16,8 @@ STATS = ('background', 'scale', 'rho')
 LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='float32', local_kernel=0,
              local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
              places=0, core_truncation=0, core_step=1800, core_drag=0, core_detail=0, networks=1,
-             signals=0, signs=False, eddies=0, eddy_steps=4, eddy_degree=15)
+             signals=0, signs=False, eddies=0, eddy_steps=4, eddy_degree=15, grain=0, rest=0, extra=0, core_flow=0,
+             fine=False)
 
 
 def digest(path):
@@ -87,9 +88,10 @@ def with_core(net, arch, relief=None):
     """A trained network in an architecture with another dynamical core, or with its first one.
 
     Its weights stay. The regressions of the first guess read the core and
-    must be fitted again, unless only the estimate of its fine part is new.
+    must be fitted again, unless only the estimate of its fine part or the
+    flow that draws the rest of it is new.
     """
-    core = ('core_truncation', 'core_step', 'core_drag', 'core_detail')
+    core = ('core_truncation', 'core_step', 'core_drag', 'core_detail', 'core_flow')
     if not arch['core_truncation'] or any(arch[k] != v for k, v in net.arch.items() if k not in core):
         raise ValueError('Base and new architecture differ')
     grown = SphereForecast(arch, net.latitude.numpy(), net.longitude.numpy(), net.static, net.regions,

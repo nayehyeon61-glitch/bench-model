@@ -114,6 +114,7 @@ def configure(model,mode):
         branch=any(part in name for part in IN_STAGES) or name.startswith(ADDED)
         train=(mode=='joint' or (mode=='lora' and low) or
                (mode=='backbone' and not low) or (mode=='transfer' and (low or branch)))
-        # The estimate of the fine part belongs to the first guess and has a fit of its own.
-        p.requires_grad_(train and not name.startswith('detail.'))
+        # The estimate of the fine part and the flow that draws the rest of it belong to the
+        # first guess and have fits of their own.
+        p.requires_grad_(train and not name.startswith(('detail.','flow.')))
     return [p for p in model.parameters() if p.requires_grad]

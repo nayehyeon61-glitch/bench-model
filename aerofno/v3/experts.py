@@ -196,9 +196,23 @@ class Generator(nn.Module):
 
     With `signs` it also reads that many signs of the processes that make
     turbulence (aerofno.v3.turbulence). Their weights start at zero.
+
+    With `grain` it reads that many random values, which every member of an
+    ensemble draws for every cell (aerofno.v3.noise.Stream). Then the members
+    are different networks cell by cell, and what they forecast differs at
+    the scale of the grid, where the smooth noise fields have no power. Every
+    grain speaks once for itself and once with each sign, so the signs decide
+    how loud chance is at a place. These weights start at zero as well.
+
+    With `fine` it reads that many numbers of the fine part inside the cell,
+    beyond what the cell means let expect: what an analysis on finer cells
+    holds at the issue time, and afterwards what the flow drew for this
+    member (aerofno.v3.flow). So the network of a cell is made for the fine
+    part from which the dynamical core of the member started there. These
+    weights start at zero too.
     """
 
-    def __init__(self, width, signals, linear_factory, signs=0):
+    def __init__(self, width, signals, linear_factory, signs=0, grain=0, fine=0):
         super().__init__()
         self.norm = nn.LayerNorm(width)
         self.hear = linear_factory(width, 2 * signals)
@@ -209,12 +223,86 @@ class Generator(nn.Module):
         if signs:
             self.sense = nn.Linear(signs, 2 * signals, bias=False)
             nn.init.zeros_(self.sense.weight)
+        self.chance = None
+        if grain:
+            self.chance = nn.Linear(grain * (1 + signs), 2 * signals, bias=False)
+            nn.init.zeros_(self.chance.weight)
+        self.inside = None
+        if fine:
+            self.inside = nn.Linear(fine, 2 * signals, bias=False)
+            nn.init.zeros_(self.inside.weight)
 
-    def forward(self, h, lead, signs=None):
+    def forward(self, h, lead, signs=None, grain=None, fine=None):
+        """h [B,H,W,D], signs [B,H,W,S], grain [B,H,W,G] and fine [B,H,W,N] give the signals [B,H,W,K].
+
+        Without grain the member has no chance of its own, and without fine
+        nothing is known of the inside of its cells beyond the estimate.
+        """
         heard = self.hear(self.norm(h), lead)
         if signs is not None:
             heard = heard + self.sense(signs)
+        if fine is not None:
+            heard = heard + self.inside(fine)
+        if grain is not None:
+            if signs is not None:
+                grain = torch.cat((grain, (grain[..., None] * signs[..., None, :]).flatten(-2)), -1)
+            heard = heard + self.chance(grain)
         return self.even(self.tell(F.silu(heard), lead))
+
+
+class Rest(nn.Module):
+    """A small network for what the copies of the trunk leave unexplained.
+
+    Members that are copies of one network with weights transformed by chance
+    (Generator with `grain`) differ only as far as the trunk turns chance into
+    weather. The spread that the truth has beyond that is left to this
+    network, which works in another way: it expands what is known of the cell
+    into features, the latent field and the signs of turbulence with their
+    sizes, and the features decide how much of every grain of chance each
+    variable gets, added to the forecast directly. Its last layer starts at
+    zero.
+    """
+
+    def __init__(self, width, channels, grain, signs, features):
+        super().__init__()
+        self.grain = grain
+        self.norm = nn.LayerNorm(width)
+        self.expand = nn.Linear(width + 2 * signs, features)
+        self.amount = nn.Linear(features, grain * channels)
+        nn.init.zeros_(self.amount.weight)
+        nn.init.zeros_(self.amount.bias)
+
+    def forward(self, h, grain, signs=None):
+        """h [B,H,W,D], grain [B,H,W,G] and signs [B,H,W,S] give [B,C,H,W] in units of the prior spread."""
+        seen = self.norm(h)
+        if signs is not None:
+            seen = torch.cat((seen, signs, signs.abs()), -1)
+        amount = self.amount(F.silu(self.expand(seen))).unflatten(-1, (self.grain, -1))
+        return torch.einsum("bhwg,bhwgc->bchw", grain, amount)
+
+
+class Addition(nn.Module):
+    """One more term of the forecast, for what the terms before it leave unexplained.
+
+    It reads what is known of a cell as one vector: the latent field that the
+    trunk hands to its readout, what entered the trunk, and the signs of
+    turbulence with their sizes if the network computes them. `units` hidden
+    units expand that vector into features, and a linear layer adds them to
+    every variable. The weights are generated from outside, by a search that
+    is rewarded for the error they explain on days that trained nothing
+    (aerofno.v3.meta). The output layer starts at zero.
+    """
+
+    def __init__(self, inputs, channels, units):
+        super().__init__()
+        self.expand = nn.Linear(inputs, units)
+        self.amount = nn.Linear(units, channels)
+        nn.init.zeros_(self.amount.weight)
+        nn.init.zeros_(self.amount.bias)
+
+    def forward(self, seen):
+        """seen [B,H,W,F] gives [B,C,H,W] in units of the prior spread."""
+        return self.amount(F.silu(self.expand(seen))).permute(0, 3, 1, 2)
 
 
 class Modulation(nn.Module):

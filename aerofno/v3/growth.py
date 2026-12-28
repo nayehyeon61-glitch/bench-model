@@ -31,6 +31,11 @@ differentiate:
     python -m aerofno.v3.train --data data/atlas --base runs/grown/model.pt \\
         --config runs/grown/config.json --out runs/grown/trained
 
+The splitting matrices are measured on the forecast without noise, so what a
+division gains at once is a gain of that forecast. In a network trained on an
+ensemble score it need not reach the members: judge a grown network by its
+ensemble, with a fair CRPS.
+
 With --divide the controller lets the units of every clone divide before it
 trains the clone, each by the signals from its own part of the globe.
 
@@ -39,10 +44,22 @@ trained: --signals 32 adds the Generator, --signs lets it read how active the
 processes are that make turbulence, and --eddies 48 carries the scales that
 live shorter than a day through short steps (aerofno.v3.turbulence). Which
 scales these are and how short the steps must be is measured first.
+
+For the ensemble, --grain 4 gives every member four random values per cell.
+The Generator reads them, so the members become copies of the network with
+weights that chance has transformed cell by cell. --rest 64 adds a small
+network of 64 features for the spread that these copies leave unexplained.
+
+--fine tells the Generator the fine part inside the cells of a network with
+core_detail, beyond what the cell means let expect. At the issue time that is
+what an analysis on finer cells holds, afterwards what the flow of core_flow
+drew for the member (aerofno.v3.flow). The network that a member passes
+through in a cell is then made for the fine part from which its core started.
 """
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -55,7 +72,7 @@ from .objective import channel_weights, ensemble_score, rollout
 from .physics import Physics
 
 # What may differ between networks around one first guess, and can be given to a trained one.
-LATER = ('hidden', 'signals', 'signs', 'eddies', 'eddy_steps', 'eddy_degree')
+LATER = ('hidden', 'signals', 'signs', 'eddies', 'eddy_steps', 'eddy_degree', 'grain', 'rest', 'extra', 'fine')
 STEPS = (.01, .02, .03, .04, .06, .08)  # of the daughters, in units of the root mean square length of the genomes
 
 
@@ -140,15 +157,28 @@ def equip(net, **parts):
     signals=K gives it a Generator that sends K signals, signs=True lets the
     Generator read the signs of turbulence, and eddies=C carries the small
     scales in C channels through short steps, whose number and smallest
-    scales are eddy_steps and eddy_degree.
+    scales are eddy_steps and eddy_degree. grain=G gives every member of an
+    ensemble G random values per cell, which the Generator reads, and rest=F
+    a network of F features for the spread that this leaves unexplained.
+    extra=U is one more term of the forecast with U hidden units, whose
+    weights aerofno.v3.meta generates. fine=True tells the Generator the
+    fine part inside the cells, for a network with core_detail.
     """
-    if any(net.arch[k] for k in ('signals', 'signs', 'eddies') if k in parts):
+    if any(net.arch[k] for k in ('signals', 'signs', 'eddies', 'grain', 'rest', 'extra', 'fine') if k in parts):
         raise ValueError('The network has such a part already')
+    if 'signs' in parts and (net.arch['grain'] or net.arch['extra']):
+        raise ValueError('The layers that read the grain and an added term are shaped by the signs: '
+                         'give the signs before the grain and the extra term, or with them')
+    if 'signals' in parts and net.arch['grain']:
+        raise ValueError('The Generator reads the grain from its first day: give the signals before the grain, or with it')
     made = checkpoint.like(net, dict(net.arch, **parts))
     keys = made.load_state_dict(net.state_dict(), strict=False)
-    new = [k for k in keys.missing_keys if not (k.startswith(('generator.', 'eddies.')) or '.wide.receptors.' in k)]
+    # Every further network of the controller has these parts too, under its own name.
+    new = [k for k in keys.missing_keys
+           if not (re.sub(r'^twins\.\d+\.', '', k).startswith(('generator.', 'eddies.', 'rest.', 'extra.'))
+                   or '.wide.receptors.' in k)]
     if new or keys.unexpected_keys:
-        raise ValueError('Only a Generator, its signs and the eddies can be added')
+        raise ValueError('Only a Generator, its signs, the eddies, the grain, the rest network and an extra term can be added')
     return made.to(net.area.device).train(net.training)
 
 
@@ -372,11 +402,14 @@ def cycle(net, archive, ids, cfg, divide, limit=None, focus=None, tokens=512):
 
 
 def run(args):
-    if (min(args.cases, args.tokens) < 1 or min(args.divide, args.signals, args.eddies) < 0
-            or not (args.divide or args.signals or args.signs or args.eddies)
+    if (min(args.cases, args.tokens) < 1 or min(args.divide, args.signals, args.eddies, args.grain, args.rest) < 0
+            or not (args.divide or args.signals or args.signs or args.eddies or args.grain or args.rest or args.fine)
             or (args.limit is not None and args.limit < 1)):
         raise ValueError('Expected positive counts, and something to do')
     net, old = checkpoint.load(args.base)
+    if args.divide and (args.fine or net.fine):
+        raise ValueError('Units cannot divide here in a network whose Generator reads the fine part inside the '
+                         'cells: the signals of division are measured without analyses on finer cells')
     recipe = json.loads(args.config.read_text()) if args.config else old
     free = dict.fromkeys(LATER)
     if {**recipe['architecture'], **free} != {**net.arch, **free}:
@@ -389,6 +422,12 @@ def run(args):
         parts['signals'] = args.signals
     if args.signs:
         parts['signs'] = True
+    if args.grain:
+        parts['grain'] = args.grain
+    if args.rest:
+        parts['rest'] = args.rest
+    if args.fine:
+        parts['fine'] = True
     if args.eddies:
         # How long every scale lives decides which of them take short steps, and how short.
         hours = turbulence.lifetimes(made, data, ids)
@@ -420,6 +459,13 @@ def main():
                         help='Let the Generator read how active the processes are that make turbulence')
     parser.add_argument('--eddies', type=int, default=0,
                         help='Carry the small scales in this many channels, 48 for example, through short steps')
+    parser.add_argument('--grain', type=int, default=0,
+                        help='Give every member of an ensemble this many random values per cell, 4 for example')
+    parser.add_argument('--rest', type=int, default=0,
+                        help='Add a network of this many features, 64 for example, for the spread left unexplained')
+    parser.add_argument('--fine', action='store_true',
+                        help='Tell the Generator the fine part inside the cells: the analysis on finer cells at the '
+                             'issue time, afterwards what the flow drew for the member')
     parser.add_argument('--limit', type=int, help='The number of units above which others die. Default: none dies')
     parser.add_argument('--cases', type=int, default=256, help='Training starts to listen to')
     parser.add_argument('--tokens', type=int, default=512, help='Cells per start that stand for the globe')

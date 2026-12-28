@@ -367,7 +367,7 @@ def test_the_estimate_learns_from_finer_analyses(weather, monkeypatch):
     assert closed['northward_wind'] > .9 and both['northward_wind'] > .9
     assert closed['temperature'] < .3 < .6 < both['temperature']
     assert not any(p.requires_grad for p in net.detail.parameters())
-    start = net.detail.start(net.core, states[-1:], x[-1:], clock(time[-1:]))
+    start = net.detail.start(net.core, states[-1:], net.detail.estimate(x[-1:], clock(time[-1:]))[0])
     miss, whole = start[:, 44:57] - fine[-1:, 39:52], (fine - net.core.smooth(states))[-1:, 39:52]
     assert float(miss.square().mean() / whole.square().mean()) < .1
     with pytest.raises(ValueError, match='half the size'):

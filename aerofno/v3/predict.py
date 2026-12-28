@@ -9,6 +9,7 @@ import torch
 
 from . import checkpoint, dynamics
 from .data import Archive, C, DT, LEVELS, channels, clock, validate_coords
+from .flow import NUMBERS
 from .noise import Stream
 
 
@@ -36,12 +37,16 @@ def history(path, init=None):
 
 
 @torch.no_grad()
-def trajectories(net, pair, issue, settings, intervene=None, ahead=None):
+def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=None):
     """Yield (zero-based member offset, one-based step, CPU physical forecasts).
 
     ahead [1,83,H,W] is the forecast of the dynamical core from the issue
     time, where an archive holds it. Only such a stored forecast can have
-    started from analyses on finer cells.
+    started from analyses on finer cells. inside [1,H,W,N] is what that
+    analysis holds inside the cells beyond the estimate, for a network whose
+    Generator reads it (SphereForecast.stored_inside). Without `ahead` the
+    core starts from the cell means: from the estimate of the fine part, and
+    with a flow from a draw of every member.
 
     intervene(step, stated) may return (guide, known) for the concepts that
     the members of one batch state at that step. The step is then repeated
@@ -66,9 +71,15 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None):
         return torch.Generator(device=device).manual_seed(seed)
 
     first, second = pair.to(device).unbind(0)
-    if net.core is not None:
-        # All members start alike, so the core runs once for the first step.
-        ahead = net.run_core(second[None], phase[1:2]) if ahead is None else ahead.to(device)
+    if ahead is not None:
+        ahead = ahead.to(device)
+    elif net.core is not None and net.flow is None:
+        # All members start alike, so the core runs once for the first step. With a flow every member
+        # draws a fine part of its own instead, as nothing else is known of the inside of the cells.
+        ahead = net.run_core(second[None], phase[1:2])
+        if net.fine:
+            # The core started from the estimate of the fine part alone.
+            inside = second.new_zeros(1, *net.shape, NUMBERS)
     for offset in range(0, members, batch):
         n = min(batch, members-offset)
         # One generator per member, so a member does not depend on the batch size.
@@ -78,10 +89,12 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None):
         for k in range(1, steps+1):
             calendar = phase[k-1:k+2].expand(n, -1, -1)
             noise = stream.next()
-            core = ahead.expand(n, -1, -1, -1) if k == 1 and ahead is not None else None
-            sample, _, stated = net(old, now, calendar, k, noise, ahead=core)
+            stored = k == 1 and ahead is not None
+            core = ahead.expand(n, -1, -1, -1) if stored else None
+            known = inside.to(device).expand(n, -1, -1, -1) if stored and inside is not None else None
+            sample, _, stated = net(old, now, calendar, k, noise, ahead=core, inside=known)
             if intervene is not None:
-                sample = net(old, now, calendar, k, noise, *intervene(k, stated), ahead=core)[0]
+                sample = net(old, now, calendar, k, noise, *intervene(k, stated), ahead=core, inside=known)[0]
             pred = net.decode(sample, calendar[:, 2])
             if not torch.isfinite(pred).all():
                 raise FloatingPointError(f'Nonfinite ensemble state at {12*k} h')
@@ -137,11 +150,13 @@ def run(args):
     np.savez(root / 'coords.npz', init=issue, time=times, lat=lat, lon=lon,
              names=names, units=units, levels=LEVELS)
     net.to(args.device)
-    ahead = None
+    ahead = inside = None
     if data is not None and net.core is not None:
         dynamics.check(net.core, data)
         ahead = net.stored_outlook(data, data.index([issue]))
-    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead):
+        if ahead is not None:
+            inside = net.stored_inside(data, Archive(args.fine) if args.fine else None, data.index([issue]))
+    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead, inside=inside):
         _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
     meta = dict(issue=str(issue), forecast=f, model_sha256=checkpoint.digest(args.model),
                 adapter_sha256=checkpoint.digest(args.adapter) if args.adapter else None,
@@ -156,6 +171,8 @@ def main():
     parser.add_argument('--adapter', type=Path)
     parser.add_argument('--input', type=Path, required=True, help='Archive directory or two-frame NPZ')
     parser.add_argument('--init', help='UTC issue time when reading an archive')
+    parser.add_argument('--fine', type=Path, help='Archive of the same analyses on cells of half the size, for a model '
+                                                  'whose Generator reads the fine part inside the cells')
     parser.add_argument('--out', type=Path, required=True, help='New directory')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     for name in ('steps','members','member-batch','seed'):

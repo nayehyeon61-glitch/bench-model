@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import cells, checkpoint, concepts, detail, dynamics, local, optim, propagator
+from . import cells, checkpoint, concepts, detail, dynamics, flow, local, optim, propagator
 from .codec import fit_stats
 from .data import Archive, LEVELS, channels, load_grid, load_relief
 from .model import SphereForecast
@@ -37,12 +37,12 @@ def validate_config(cfg):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
                        (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
-                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail'), (a, 'signals'), (a, 'eddies'),
+                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail'), (a, 'core_flow'), (a, 'signals'), (a, 'eddies'), (a, 'grain'), (a, 'rest'), (a, 'extra'),
                        (a, 'eddy_degree')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
-    if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], a['signs'], t['extend_knots'])):
-        raise ValueError('seasonal_routing, sparse, signs and extend_knots must be true or false')
+    if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], a['signs'], a['fine'], t['extend_knots'])):
+        raise ValueError('seasonal_routing, sparse, signs, fine and extend_knots must be true or false')
     if a['trunk'] not in ('routed', 'dense') or a['precision'] not in ('float32', 'bf16'):
         raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
     hidden = a['hidden'] if isinstance(a['hidden'], list) else [a['hidden']]
@@ -59,6 +59,8 @@ def validate_config(cfg):
     counts += [v[k] for v in t['curriculum'] for k in ('steps','updates')]
     counts += [v['members'] for v in t['curriculum'] if 'members' in v]
     counts += [a['noise_degree'], *t['pool_factors']]
+    if a['core_flow']:
+        counts.append(t.get('flow_updates'))
     if any(type(v) is not int or v <= 0 for v in counts):
         raise ValueError('Counts must be positive integers')
     if type(t['members']) is not int or t['members'] < 2 or t['validation_members'] < 2:
@@ -123,7 +125,22 @@ def reshuffled(ids, rng):
         yield from rng.permutation(ids)
 
 
-def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None, focus=None):
+def told_analyses(net, data, path):
+    """The archive of analyses on finer cells that a Generator with fine is told about, or None if it needs none.
+
+    Stored forecasts of the core started from such analyses, and the
+    Generator reads what these held inside the cells. Where the core runs
+    from the cell means instead, it reads what the flow drew.
+    """
+    if not net.fine or data.outlook is None:
+        return None
+    if path is None:
+        raise ValueError('fine tells the Generator what the analyses hold inside the cells: '
+                         'give their archive on finer cells with --fine')
+    return Archive(path)
+
+
+def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None, focus=None, finer=None):
     """One optimizer step, sharpness-aware when training.sharpness is positive.
 
     The sharpness-aware step of Foret et al. (2021) evaluates the gradient at
@@ -139,7 +156,7 @@ def update(net, data, ids, steps, cfg, physics, params, opt, seed, members=None,
     def gradient():
         opt.zero_grad(set_to_none=True)
         rng = torch.Generator(device=device).manual_seed(seed)
-        return rollout(net, data, ids, steps, cfg, physics, members, rng, focus)[0]
+        return rollout(net, data, ids, steps, cfg, physics, members, rng, focus, finer)[0]
 
     terms = gradient()
     if t['sharpness']:
@@ -175,18 +192,21 @@ def _initialize(args, cfg, data, train_ids):
 
     reports = {}
     parent, learned, fitted_already = None, 0, bool(args.base)
-    new_detail = arch['core_detail'] > 0
+    new_detail, new_flow = arch['core_detail'] > 0, arch['core_flow'] > 0
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
         parent, learned = old['period'], longest_rollout(net)
         if old['architecture'] == arch:
-            new_detail = False
+            new_detail = new_flow = False
         else:
             if args.mode == 'lora':
                 raise ValueError('An adapter keeps the architecture of its base model')
             net = checkpoint.with_core(net, arch, load_relief(args.relief) if args.relief else net.relief)
-            if {**old['architecture'], 'core_detail': arch['core_detail']} != arch:
+            if {**old['architecture'], 'core_flow': arch['core_flow']} == arch:
+                # Only the flow is new or has another width. The estimate of the fine part stays.
+                new_detail = False
+            if {**old['architecture'], 'core_detail': arch['core_detail'], 'core_flow': arch['core_flow']} != arch:
                 # A new first guess changes what every forecast step has to add. The later knots start over.
                 fitted_already, learned = False, 0
                 if t['extend_knots']:
@@ -221,6 +241,10 @@ def _initialize(args, cfg, data, train_ids):
         if args.fine is None:
             raise ValueError('core_detail is fitted to analyses on finer cells: give their archive with --fine')
         reports['detail'] = detail.fit(net, data, Archive(args.fine), train_ids, t['detail_updates'], t['seed'])
+    if new_flow:
+        if args.fine is None:
+            raise ValueError('core_flow is fitted to analyses on finer cells: give their archive with --fine')
+        reports['flow'] = flow.fit(net, data, Archive(args.fine), train_ids, t['flow_updates'], t['seed'])
     if arch['concepts'] and not fitted_already:
         # A base model brings the spread of its concepts. Here the first guess is new.
         net.concept_scale.copy_(concepts.fit_scale(net, data, train_ids, t['normalization_frames']))
@@ -280,6 +304,7 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     net, fits, learned = _initialize(args, cfg, data, initial)
     net = net.to(device)
+    finer = told_analyses(net, data, args.fine)
     physics = Physics(LEVELS).to(device)
     focus = load_focus(args.focus, net).to(device) if args.focus else None
     params = configure(net, args.mode)
@@ -291,7 +316,7 @@ def run(args):
                 total=sum(v.numel() for v in net.parameters()), surface_mask=data.surface is not None,
                 focus=str(args.focus) if args.focus else None,
                 propagator=fits.get('propagator'), local=fits.get('local'), cells=fits.get('cells'),
-                detail=fits.get('detail'), device=str(device),
+                detail=fits.get('detail'), flow=fits.get('flow'), device=str(device),
                 accelerator=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
                 validation_inits=[str(data.time[i]) for i in cases])
     (out / 'run.json').write_text(json.dumps(meta, indent=2))
@@ -310,7 +335,7 @@ def run(args):
             net.train()
             ids = np.fromiter(order, np.int64, t['batch'])
             terms = update(net, data, ids, n, cfg, physics, params, opt, t['seed'] + global_step,
-                           stage.get('members'), focus)
+                           stage.get('members'), focus, finer)
             decay.step()
             global_step += 1
             if step == stage['updates'] and t['extend_knots'] and n >= learned:
@@ -324,7 +349,7 @@ def run(args):
                 record['gpu_peak_gb'] = round(torch.cuda.max_memory_allocated(device) / 2**30, 3)
             # Select on the full forecast horizon, once training has reached its longest rollout.
             if n == final:
-                score, curve = validate(net, data, cases, horizon, cfg)
+                score, curve = validate(net, data, cases, horizon, cfg, finer)
                 record.update(validation_crps=score, crps_per_step=curve)
                 if score < best:
                     best, selected = score, record
@@ -355,7 +380,8 @@ def main():
     source.add_argument('--atlas', type=Path, help='Directory with original Atlas weights.pt and lock.json')
     source.add_argument('--base', type=Path, help='Full V3 model.pt')
     parser.add_argument('--relief', type=Path, help='grid.npz with the finer relief, to give a --base model a finer core')
-    parser.add_argument('--fine', type=Path, help='ERA5 archive on cells of half the size, to fit core_detail')
+    parser.add_argument('--fine', type=Path, help='ERA5 archive on cells of half the size, to fit core_detail and core_flow '
+                                                  'and to tell a Generator with fine the inside of the cells')
     parser.add_argument('--focus', type=Path, help='focus.npy with a weight per cell, as aerofno.v3.controller writes it')
     parser.add_argument('--fit-only', action='store_true',
                         help='Fit the first guess of the configuration to a --base model and stop before the training')

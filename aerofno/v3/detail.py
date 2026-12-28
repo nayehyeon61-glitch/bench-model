@@ -71,6 +71,8 @@ class Detail(nn.Module):
         nn.init.zeros_(self.out.bias)
         self.rows = nn.Parameter(torch.zeros(4, rows, 1, hidden))
         self.places = nn.Parameter(torch.zeros(rows, width, hidden))
+        # Numbers per cell that `estimate` hands on beside the estimate itself.
+        self.known = count + hidden
 
     def split(self, fine):
         """The three numbers per cell [B,3*F,H,W] of a fine part [B,F,2H,2W].
@@ -103,27 +105,72 @@ class Detail(nn.Module):
         around = torch.cat((around[:, :, :middle], around[:, :, middle + 1:]), 2).flatten(1, 2)
         return torch.cat((q.new_ones(b, 1, h, w), q, around), 1).permute(0, 2, 3, 1)
 
-    def learned(self, rows, season):
-        """What the network adds to the regression [B,H,W,3*F], in units of the size of the numbers."""
+    def hidden(self, rows, season):
+        """The last hidden layer of the network [B,H,W,hidden]."""
         gain, offset, gain2, offset2 = self.rows
         h = self.first(rows / self.scale) * (1 + gain) + offset + self.places + self.season(season)[:, None, None]
         h = F.gelu(h)
-        h = h + F.gelu(self.second(h) * (1 + gain2) + offset2)
-        return self.out(h)
+        return h + F.gelu(self.second(h) * (1 + gain2) + offset2)
+
+    def learned(self, rows, season):
+        """What the network adds to the regression [B,H,W,3*F], in units of the size of the numbers."""
+        return self.out(self.hidden(rows, season))
+
+    def estimate(self, x, season):
+        """The numbers [B,H,W,3*F] in units of their size, and what is known about every cell [B,H,W,known].
+
+        The second result holds the predictors and the last hidden layer. It
+        is what aerofno.v3.flow reads to draw the part that the estimate leaves.
+        """
+        rows = self.predictors(x)
+        h = self.hidden(rows, season)
+        return rows @ self.weight + self.out(h), torch.cat((rows / self.scale, h), -1)
 
     def forward(self, x, season):
         """The fine part [B,F,2H,2W] in physical units for encoded states and the calendar [B,8] of their time."""
-        rows = self.predictors(x)
-        return self.field(rows @ self.weight + self.learned(rows, season))
+        return self.field(self.estimate(x, season)[0])
 
     def field(self, numbers):
         """The fine part [B,F,2H,2W] for numbers [B,H,W,3*F] in units of their size."""
         return self.merge((numbers * self.size).permute(0, 3, 1, 2))
 
-    def start(self, core, now, x, season):
-        """The state on finer cells from which `core` should start. Only the channels 5 to 69 are filled, which it reads."""
+    def start(self, core, now, numbers):
+        """The state on finer cells from which `core` should start, for numbers [B,H,W,3*F] in units of their size.
+
+        Only the channels 5 to 69 are filled, which the core reads.
+        """
         with torch.autocast(now.device.type, enabled=False):
-            return F.pad(core.smooth(now.float()) + self(x.float(), season), (0, 0, 0, 0, 5, 0))
+            return F.pad(core.smooth(now.float()) + self.field(numbers.float()), (0, 0, 0, 0, 5, 0))
+
+
+def some(pool, count):
+    """At most `count` entries of `pool`, evenly spaced."""
+    return pool[np.linspace(0, len(pool) - 1, min(len(pool), count), dtype=int)]
+
+
+def analyses(net, archive, finer, ids):
+    """The starts to fit on, those held out, and a reader of one analysis with its fine part.
+
+    The last tenth of the starts is held out. The reader returns the encoded
+    state, the calendar of its time and the true fine part [1,F,2H,2W].
+    """
+    axes = (finer.lat, halves(archive.lat)), (finer.lon, np.arange(2 * len(archive.lon)) * 180 / len(archive.lon))
+    if any(len(a) != len(b) or not np.allclose(a, b, rtol=0, atol=1e-4) for a, b in axes):
+        raise ValueError("The finer analyses must have cells of half the size, the first ones centred on the same meridian")
+    cut = int(.9 * len(ids))
+    early, late = ids[:cut], ids[cut:]
+    late = late[late - early[-1] >= EMBARGO]
+    if not len(late):
+        raise ValueError("Too few analyses to fit the fine part")
+    device = net.area.device
+
+    def case(i):
+        now = torch.from_numpy(np.array(archive.state[[i]])).to(device)
+        season = clock(archive.time[[i]]).to(device)
+        whole = torch.from_numpy(np.array(finer.state[finer.index(archive.time[[i]])])).to(device)
+        return net.encode(now, season), season, whole[:, 5:5 + FIELDS] - net.core.smooth(now)
+
+    return early, late, case
 
 
 def fit(net, archive, finer, ids, updates, seed):
@@ -133,24 +180,9 @@ def fit(net, archive, finer, ids, updates, seed):
     share of the variance of the fine part that the estimate explains, as a
     mean over the levels of each variable.
     """
-    detail, core, device = net.detail, net.core, net.area.device
-    axes = (finer.lat, halves(archive.lat)), (finer.lon, np.arange(2 * len(archive.lon)) * 180 / len(archive.lon))
-    if any(len(a) != len(b) or not np.allclose(a, b, rtol=0, atol=1e-4) for a, b in axes):
-        raise ValueError("The finer analyses must have cells of half the size, the first ones centred on the same meridian")
-    cut = int(.9 * len(ids))
-    early, late = ids[:cut], ids[cut:]
-    late = late[late - early[-1] >= EMBARGO]
-    if not len(late):
-        raise ValueError("Too few analyses to fit the fine part")
-    some = lambda pool, count: pool[np.linspace(0, len(pool) - 1, min(len(pool), count), dtype=int)]
+    detail = net.detail
+    early, late, case = analyses(net, archive, finer, ids)
     size = lambda x: (x.square() * detail.finer_area).sum((0, 2, 3))
-
-    def case(i):
-        """Encoded state, season and true fine part [1,F,2H,2W] of one analysis."""
-        now = torch.from_numpy(np.array(archive.state[[i]])).to(device)
-        season = clock(archive.time[[i]]).to(device)
-        whole = torch.from_numpy(np.array(finer.state[finer.index(archive.time[[i]])])).to(device)
-        return net.encode(now, season), season, whole[:, 5:5 + FIELDS] - core.smooth(now)
 
     with torch.no_grad():
         moment = numbers = power = 0.

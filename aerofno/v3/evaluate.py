@@ -19,7 +19,7 @@ from .scores import Scorecard, verify
 
 
 @torch.no_grad()
-def score(net, data, issues, leads, settings, label="", told=None):
+def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     """Run one ensemble per issue index and verify it at the requested leads (hours).
 
     told(issue index) may give an intervention on the concepts for that case.
@@ -41,7 +41,8 @@ def score(net, data, issues, leads, settings, label="", told=None):
         pair = data.batch([i], 0)[0][0]
         kept = {int(k): [] for k in steps}
         ahead = net.stored_outlook(data, [i])
-        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead):
+        inside = None if ahead is None else net.stored_inside(data, finer, [i])
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead, inside):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):
@@ -72,7 +73,8 @@ def run(args):
     net.to(args.device)
     if net.core is not None:
         dynamics.check(net.core, data)
-    card = score(net, data, issues, leads, f, args.label or str(args.model))
+    card = score(net, data, issues, leads, f, args.label or str(args.model),
+                 finer=Archive(args.fine) if args.fine else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     card.save(args.out)
 
@@ -82,6 +84,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--data", type=Path, required=True, help="Archive directory with the analyses")
+    parser.add_argument("--fine", type=Path, help="Archive of the same analyses on cells of half the size, for a model "
+                                                  "whose Generator reads the fine part inside the cells")
     parser.add_argument("--out", type=Path, required=True, help="Scorecard .npz")
     parser.add_argument("--start", required=True, help="First issue time")
     parser.add_argument("--stop", required=True, help="Exclusive")
