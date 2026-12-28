@@ -37,7 +37,7 @@ def history(path, init=None):
 
 
 @torch.no_grad()
-def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=None):
+def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=None, analysis=None):
     """Yield (zero-based member offset, one-based step, CPU physical forecasts).
 
     ahead [1,83,H,W] is the forecast of the dynamical core from the issue
@@ -47,6 +47,13 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=
     Generator reads it (SphereForecast.stored_inside). Without `ahead` the
     core starts from the cell means: from the estimate of the fine part, and
     with a flow from a draw of every member.
+
+    analysis [1,83,2H,2W] is the analysis of the issue time on cells of half
+    the size. With it and a positive settings['start_draw'], the members of a
+    network with a flow do not share the stored forecast at the first step.
+    Every member starts the core from the analysis plus that many times a
+    draw of its own, so that the flow spreads the members from the issue
+    time on and not only from the second step.
 
     intervene(step, stated) may return (guide, known) for the concepts that
     the members of one batch state at that step. The step is then repeated
@@ -71,7 +78,15 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=
         return torch.Generator(device=device).manual_seed(seed)
 
     first, second = pair.to(device).unbind(0)
-    if ahead is not None:
+    amount = float(settings.get('start_draw') or 0.)
+    if amount < 0 or amount and (analysis is None or net.flow is None):
+        raise ValueError('start_draw is a positive share of the draw, for a network with a flow and the analysis of the '
+                         'issue time on finer cells')
+    if amount:
+        analysis = analysis.to(device)
+        if analysis.shape != (1, C, 2*net.shape[0], 2*net.shape[1]):
+            raise ValueError('Expected the analysis [1,83,2H,2W] on cells of half the size')
+    elif ahead is not None:
         ahead = ahead.to(device)
     elif net.core is not None and net.flow is None:
         # All members start alike, so the core runs once for the first step. With a flow every member
@@ -89,9 +104,15 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=
         for k in range(1, steps+1):
             calendar = phase[k-1:k+2].expand(n, -1, -1)
             noise = stream.next()
-            stored = k == 1 and ahead is not None
-            core = ahead.expand(n, -1, -1, -1) if stored else None
-            known = inside.to(device).expand(n, -1, -1, -1) if stored and inside is not None else None
+            if k == 1 and amount:
+                chance = noise[:, -net.chance:].permute(0, 2, 3, 1)
+                core, known = net.started(now, calendar[:, 1], chance, analysis.expand(n, -1, -1, -1), amount)
+                if not net.fine:
+                    known = None
+            else:
+                stored = k == 1 and ahead is not None
+                core = ahead.expand(n, -1, -1, -1) if stored else None
+                known = inside.to(device).expand(n, -1, -1, -1) if stored and inside is not None else None
             sample, _, stated = net(old, now, calendar, k, noise, ahead=core, inside=known)
             if intervene is not None:
                 sample = net(old, now, calendar, k, noise, *intervene(k, stated), ahead=core, inside=known)[0]
@@ -134,7 +155,7 @@ def run(args):
     pair, issue, lat, lon, data = history(args.input, args.init)
     checkpoint.same_grid(net, lat, lon)
     f = dict(cfg['forecast'])
-    for key in ('steps', 'members', 'member_batch', 'seed'):
+    for key in ('steps', 'members', 'member_batch', 'seed', 'start_draw'):
         value = getattr(args, key)
         if value is not None:
             f[key] = value
@@ -150,13 +171,18 @@ def run(args):
     np.savez(root / 'coords.npz', init=issue, time=times, lat=lat, lon=lon,
              names=names, units=units, levels=LEVELS)
     net.to(args.device)
-    ahead = inside = None
+    ahead = inside = analysis = None
+    finer = Archive(args.fine) if args.fine else None
     if data is not None and net.core is not None:
         dynamics.check(net.core, data)
         ahead = net.stored_outlook(data, data.index([issue]))
         if ahead is not None:
-            inside = net.stored_inside(data, Archive(args.fine) if args.fine else None, data.index([issue]))
-    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead, inside=inside):
+            inside = net.stored_inside(data, finer, data.index([issue]))
+    if f.get('start_draw'):
+        if finer is None:
+            raise ValueError('--start-draw needs the analysis of the issue time on finer cells (--fine)')
+        analysis = torch.from_numpy(np.array(finer.state[finer.index([issue])]))
+    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead, inside=inside, analysis=analysis):
         _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
     meta = dict(issue=str(issue), forecast=f, model_sha256=checkpoint.digest(args.model),
                 adapter_sha256=checkpoint.digest(args.adapter) if args.adapter else None,
@@ -172,7 +198,11 @@ def main():
     parser.add_argument('--input', type=Path, required=True, help='Archive directory or two-frame NPZ')
     parser.add_argument('--init', help='UTC issue time when reading an archive')
     parser.add_argument('--fine', type=Path, help='Archive of the same analyses on cells of half the size, for a model '
-                                                  'whose Generator reads the fine part inside the cells')
+                                                  'whose Generator reads the fine part inside the cells, and for '
+                                                  '--start-draw')
+    parser.add_argument('--start-draw', type=float, help='Every member starts the core at the issue time from the analysis '
+                                                         'on finer cells plus this many times a draw of the flow. '
+                                                         'Without it all members share the stored forecast of the core')
     parser.add_argument('--out', type=Path, required=True, help='New directory')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     for name in ('steps','members','member-batch','seed'):

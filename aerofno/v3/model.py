@@ -448,24 +448,39 @@ class SphereForecast(nn.Module):
         return self.inside(now,clock(archive.time[ids]).to(device),whole)
 
     @torch.no_grad()
-    def started(self,now,season,chance=None):
-        """Physical forecast of the core from the state now, whose calendar terms are season, and what was drawn for its start.
+    def started(self,now,season,chance=None,finer=None,amount=1.):
+        """Physical forecast of the core from the state now, whose calendar terms are season, and the fine part of its start.
 
         Of the scales inside the cells the core knows what the detail module
         estimates, if there is one. With chance [B,H,W,N] and a flow, every
         state also gets a draw of what the estimate leaves, so that members
         with the same cell means start the core from different fine parts.
-        The draw [B,H,W,N] is returned in units of the size of its numbers,
-        or None if nothing was drawn.
+
+        finer [B,83,2H,2W] is an analysis of `now` on cells of half the size.
+        The core then starts from the analysis, and a draw is added to it
+        `amount` times: the doubt about the inside of the cells that remains
+        at the issue time.
+
+        The second result [B,H,W,N] is what the start holds inside the cells
+        beyond the estimate, in units of the size of its numbers. It is None
+        if the start is the estimate alone.
         """
         if self.detail is None:
-            return self.core(now,None),None
+            return self.core(now,finer),None
         numbers,known=self.detail.estimate(self.encode(now,season).float(),season)
         drawn=None
         if self.flow is not None and chance is not None:
             drawn=self.flow(chance,known)
-            numbers=numbers+drawn
-        return self.core(now,self.detail.start(self.core,now,numbers)),drawn
+        if finer is None:
+            if drawn is not None:
+                numbers=numbers+drawn
+            return self.core(now,self.detail.start(self.core,now,numbers)),drawn
+        beyond=self.inside(now,season,finer)
+        if drawn is not None and amount:
+            beyond=beyond+amount*drawn
+            finer=finer.clone()
+            finer[:,5:5+NUMBERS//3]+=self.detail.field(amount*drawn.float())
+        return self.core(now,finer),beyond
 
     def run_core(self,now,season,chance=None):
         """The forecast of the core alone, as `started` gives it."""

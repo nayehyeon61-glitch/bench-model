@@ -353,6 +353,61 @@ def test_training_forecasts_and_scores_read_the_analyses_on_finer_cells(weather)
             run(net, data, [1], 2, cfg)
 
 
+def test_members_can_start_from_draws_around_the_analysis(weather):
+    build, (coarse, fine), cfg = weather
+    net = told(build, fine=True)
+    with torch.no_grad():
+        net.generator.inside.weight.normal_(std=.3, generator=torch.Generator().manual_seed(5))
+    data, finer = stored(net, coarse, fine)
+    pair = data.batch([1], 0)[0][0]
+    now, season = pair[1:], clock(data.time[[1]])
+    whole = torch.from_numpy(np.array(finer.state[[1]]))
+    ahead, inside = net.stored_outlook(data, [1]), net.stored_inside(data, finer, [1])
+    # From the analysis alone the core gives the stored forecast, and the start holds what the analysis holds.
+    alone, beyond = net.started(now, season, finer=whole)
+    torch.testing.assert_close(alone, ahead, rtol=1e-4, atol=1e-3)
+    torch.testing.assert_close(beyond, inside)
+    many = lambda v: v.expand(2, *v.shape[1:])
+    noise = Stream(net, 2, 1, torch.Generator().manual_seed(1)).next()
+    chance = noise[:, -net.chance:].permute(0, 2, 3, 1)
+    drawn = net.started(many(now), many(season), chance)[1]
+    starts, forward = [], net.core.forward
+    net.core.forward = lambda state, start=None: (starts.append(start), forward(state, start))[1]
+    # A share of the draw moves the start of every member, and the Generator is told of the moved start. The share is
+    # small because the few waves of this core do not survive a rough start: a member that blows up keeps its state.
+    moved, known = net.started(many(now), many(season), chance, many(whole), .01)
+    torch.testing.assert_close(starts[-1][:, 5:70], many(whole)[:, 5:70] + net.detail.field(.01 * drawn))
+    torch.testing.assert_close(starts[-1][:, :5], many(whole)[:, :5], rtol=0, atol=0)
+    torch.testing.assert_close(known, many(inside) + .01 * drawn)
+    assert (moved[0] - moved[1]).abs().amax() > 1e-3 and (moved - alone).abs().amax() > 1e-3
+    # No share, or no chance: the analysis itself.
+    for nothing in (net.started(many(now), many(season), chance, many(whole), 0.), net.started(many(now), many(season), None, many(whole))):
+        torch.testing.assert_close(nothing[0], many(alone), rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(nothing[1], many(inside))
+    del net.core.forward
+    settings = dict(cfg['forecast'], steps=2, members=2, member_batch=2)
+    first = lambda model=net, share=None, **given: torch.cat([y for _, k, y in trajectories(
+        model, pair, data.time[1], dict(settings, start_draw=share), ahead=ahead, inside=inside if model.fine else None, **given)
+        if k == 1])
+    shared = first()
+    torch.testing.assert_close(first(share=0., analysis=whole), shared, rtol=0, atol=0)
+    apart = first(share=.01, analysis=whole)
+    assert (apart - shared).abs().amax() > 1e-4
+    # The members move apart by more than their noise alone moves them.
+    assert (apart[0] - apart[1]).square().mean() > (shared[0] - shared[1]).square().mean()
+    plain = told(build)
+    assert (first(plain, share=.01, analysis=whole) - first(plain)).abs().amax() > 1e-4
+    for wrong in (dict(share=.5), dict(share=-1., analysis=whole), dict(model=told(build, core_flow=0), share=.5, analysis=whole)):
+        with pytest.raises(ValueError, match='start_draw'):
+            first(**wrong)
+    with pytest.raises(ValueError, match='half the size'):
+        first(share=.5, analysis=whole[..., ::2, ::2])
+    card = score(net, data, [1], [12, 24], dict(settings, start_draw=.01), finer=finer)
+    assert np.isfinite(card.fair[..., :5]).all()
+    with pytest.raises(ValueError, match='--fine'):
+        score(plain, data, [1], [12], dict(settings, start_draw=.5))
+
+
 def test_trained_networks_get_a_generator_that_reads_the_fine_part(weather, tmp_path, monkeypatch):
     build, (coarse, fine), cfg = weather
     one = build(core_detail=8, core_flow=16, trunk='dense', hidden=20).eval()

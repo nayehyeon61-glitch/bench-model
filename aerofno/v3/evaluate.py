@@ -23,7 +23,10 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     """Run one ensemble per issue index and verify it at the requested leads (hours).
 
     told(issue index) may give an intervention on the concepts for that case.
-    Only aerofno.v3.concepts uses it, for diagnosis.
+    Only aerofno.v3.concepts uses it, for diagnosis. finer is an archive of
+    the same analyses on cells of half the size, for a network whose
+    Generator reads the fine part, or whose members start from draws around
+    the analysis (settings['start_draw']).
     """
     leads = np.asarray(leads, dtype=np.int64)
     if not len(leads) or (leads % 12).any() or leads.min() < 12 or len(set(leads.tolist())) != len(leads):
@@ -37,12 +40,17 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     card = Scorecard(data.time[issues], leads, members, label)
     area = net.area.cpu()
     rng = torch.Generator().manual_seed(0)
+    drawing = bool(settings.get('start_draw'))
+    if drawing and finer is None:
+        raise ValueError('Members that start from draws around the analysis need the analyses on finer cells (--fine)')
     for row, i in enumerate(issues):
         pair = data.batch([i], 0)[0][0]
         kept = {int(k): [] for k in steps}
         ahead = net.stored_outlook(data, [i])
         inside = None if ahead is None else net.stored_inside(data, finer, [i])
-        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead, inside):
+        analysis = torch.from_numpy(np.array(finer.state[finer.index(data.time[[i]])])) if drawing else None
+        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead, inside,
+                                         analysis):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):
@@ -57,7 +65,7 @@ def run(args):
     data = Archive(args.data)
     checkpoint.same_grid(net, data.lat, data.lon)
     f = dict(cfg["forecast"])
-    for key in ("members", "member_batch", "seed"):
+    for key in ("members", "member_batch", "seed", "start_draw"):
         value = getattr(args, key)
         if value is not None:
             f[key] = value
@@ -85,7 +93,11 @@ def main():
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--data", type=Path, required=True, help="Archive directory with the analyses")
     parser.add_argument("--fine", type=Path, help="Archive of the same analyses on cells of half the size, for a model "
-                                                  "whose Generator reads the fine part inside the cells")
+                                                  "whose Generator reads the fine part inside the cells, and for "
+                                                  "--start-draw")
+    parser.add_argument("--start-draw", type=float, help="Every member starts the core at the issue time from the analysis "
+                                                         "on finer cells plus this many times a draw of the flow. "
+                                                         "Without it all members share the stored forecast of the core")
     parser.add_argument("--out", type=Path, required=True, help="Scorecard .npz")
     parser.add_argument("--start", required=True, help="First issue time")
     parser.add_argument("--stop", required=True, help="Exclusive")
