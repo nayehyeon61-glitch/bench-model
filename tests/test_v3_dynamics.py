@@ -266,11 +266,11 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     net = build(core_truncation=0)
     rng = torch.Generator().manual_seed(2)
     with torch.no_grad():
-        for value in (net.guess.modes, net.local.weight0, net.cells.weight, net.hint.weight):
+        for value in (net.guess.modes, net.local.weight0, net.cells.weight, net.hint.weight, net.lift.B):
             value.normal_(std=.01, generator=rng)
     cfg['period'] = dict(start='2018-01-01T00', validation='2018-01-03T00', stop='2018-01-04T12')
     cfg['forecast']['steps'] = 1
-    cfg['training'].update(validation_cases=1, batch=1, curriculum=[dict(steps=1, updates=1)])
+    cfg['training'].update(validation_cases=1, batch=1, curriculum=[dict(steps=1, updates=1)], extend_knots=True)
     checkpoint.save(tmp_path / 'base.pt', net, dict(cfg, architecture=net.arch), {})
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(cfg))
@@ -309,6 +309,8 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     start, stored = checkpoint.load(tmp_path / 'start' / 'model.pt')
     torch.testing.assert_close(start.lift.weight, net.lift.weight, rtol=0, atol=0)
     torch.testing.assert_close(start.prior, result.prior, rtol=0, atol=0)
+    # What longer rollouts taught the network belonged to the old first guess.
+    assert (start.lift.B == net.lift.B[:1]).all()
     assert stored['architecture'] == start.arch and stored['training'] == cfg['training']
     with pytest.raises(ValueError, match='--fit-only'):
         train.run(argparse.Namespace(**dict(args, fit_only=True), out=tmp_path / 'never', base=None))

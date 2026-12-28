@@ -55,6 +55,11 @@ class TimeLinear(nn.Linear):
         last=bisect_left(self.knots,steps)
         self.B[last+1:]=self.B[last]
 
+    def reach(self):
+        """The last knot, in steps, with a value of its own. Untrained ones are zero or repeat the one before."""
+        own=[k for k,b,before in zip(self.knots,self.B,[None,*self.B]) if b.any() and (before is None or not torch.equal(b,before))]
+        return own[-1] if own else 0
+
     def _merged(self,lead):
         weight=self.weight+self.factor*(self.right(lead)@self.A)
         return weight if self.mask is None else weight*self.mask
@@ -84,6 +89,11 @@ def extend(model,steps):
     for layer in model.modules():
         if isinstance(layer,TimeLinear):
             layer.extend(steps)
+
+
+def longest_rollout(model):
+    """How far the rollouts went, in steps, that trained the knots of a model. Zero for a new one."""
+    return max((layer.reach() for layer in model.modules() if isinstance(layer,TimeLinear)),default=0)
 
 
 def configure(model,mode):

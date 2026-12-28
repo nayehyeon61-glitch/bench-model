@@ -14,7 +14,7 @@ from .data import Archive, LEVELS, channels, load_grid, load_relief
 from .model import SphereForecast
 from .objective import channel_weights, lead_weights, rollout, validate
 from .physics import Physics
-from .temporal import configure, extend, knots_in_steps
+from .temporal import configure, extend, knots_in_steps, longest_rollout
 
 
 def validate_config(cfg):
@@ -174,16 +174,18 @@ def _initialize(args, cfg, data, train_ids):
     if args.base:
         net, old = checkpoint.load(args.base)
         checkpoint.same_grid(net, data.lat, data.lon)
-        parent, learned = old['period'], old['training']['curriculum'][-1]['steps']
+        parent, learned = old['period'], longest_rollout(net)
         if old['architecture'] == arch:
             new_detail = False
         else:
             if args.mode == 'lora':
                 raise ValueError('An adapter keeps the architecture of its base model')
-            if {**old['architecture'], 'core_detail': arch['core_detail']} != arch:
-                # A new first guess changes what every forecast step has to add.
-                fitted_already, learned = False, 0
             net = checkpoint.with_core(net, arch, load_relief(args.relief) if args.relief else net.relief)
+            if {**old['architecture'], 'core_detail': arch['core_detail']} != arch:
+                # A new first guess changes what every forecast step has to add. The later knots start over.
+                fitted_already, learned = False, 0
+                if t['extend_knots']:
+                    extend(net, 1)
     elif args.atlas:
         net = checkpoint.from_atlas(args.atlas, arch, data.lat, data.lon)
         source = json.loads((args.atlas / 'lock.json').read_text())['config']

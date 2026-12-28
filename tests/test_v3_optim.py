@@ -11,7 +11,7 @@ from aerofno.v3.data import LEVELS
 from aerofno.v3.model import SphereForecast
 from aerofno.v3.objective import rollout
 from aerofno.v3.physics import Physics
-from aerofno.v3.temporal import configure
+from aerofno.v3.temporal import configure, extend
 from aerofno.v3.train import run, validate_config
 
 
@@ -124,13 +124,13 @@ def test_training_continues_a_base_and_extends_only_the_knots_that_it_has_not_tr
     cfg['period'] = dict(start='2018-01-01T00', validation='2018-01-02T12', stop='2018-01-04T00')
     cfg['forecast']['steps'] = 1
     cfg['training'].update(optimizer='muon', extend_knots=True, validation_cases=1, batch=1)
-    with torch.no_grad():
-        for layer in (net.lift, net.mix):
-            layer.B.normal_(generator=torch.Generator().manual_seed(0))
-    for longest in (1, 2):
-        trained = dict(cfg, training=dict(cfg['training'], curriculum=[dict(steps=longest, updates=5)]))
+    for longest in (2, 1):
+        with torch.no_grad():
+            for layer in (net.lift, net.mix):
+                layer.B.normal_(generator=torch.Generator().manual_seed(0))
+        extend(net, longest)
         base = tmp_path / f'base{longest}.pt'
-        checkpoint.save(base, net, trained, {})
+        checkpoint.save(base, net, cfg, {})
         config = tmp_path / 'config.json'
         config.write_text(json.dumps(dict(cfg, training=dict(cfg['training'], curriculum=[
             dict(steps=1, updates=1, members=1, peak=1.), dict(steps=1, updates=1, peak=.5)]))))

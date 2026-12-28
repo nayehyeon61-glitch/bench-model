@@ -16,7 +16,7 @@ from aerofno.v3.objective import channel_weights, ensemble_score, pool, rollout,
 from aerofno.v3.physics import Physics
 from aerofno.v3.predict import _update, trajectories
 from aerofno.v3.scores import crps
-from aerofno.v3.temporal import TimeLinear, configure, extend, is_adapter
+from aerofno.v3.temporal import TimeLinear, configure, extend, is_adapter, longest_rollout
 from aerofno.v3.train import reshuffled, schedule, update, validate_config
 
 
@@ -60,6 +60,27 @@ def test_later_knots_can_inherit_what_short_rollouts_learned(tiny):
         net.lift.B[0].fill_(.5)
     extend(net, 1)
     assert (net.lift.B == .5).all()
+
+
+def test_the_knots_tell_how_far_the_training_went(tiny):
+    net = tiny[0]
+    knots = net.lift.knots
+    assert longest_rollout(net) == 0
+    with torch.no_grad():
+        net.lift.B[0].fill_(1.)
+    assert longest_rollout(net) == knots[0]
+    # Copies of the last trained knot do not count, and neither does what a decay leaves of them.
+    extend(net, 1)
+    with torch.no_grad():
+        net.lift.B *= .9
+    assert longest_rollout(net) == knots[0]
+    with torch.no_grad():
+        net.lift.B[1].fill_(2.)
+    extend(net, knots[1])
+    assert longest_rollout(net) == knots[1]
+    with torch.no_grad():
+        net.mix.B[-1].fill_(1.)
+    assert longest_rollout(net) == knots[-1]
 
 
 @pytest.mark.parametrize('mode', ['joint','backbone','lora','transfer'])

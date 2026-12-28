@@ -378,8 +378,8 @@ def test_a_trained_network_can_get_the_estimate(weather, tmp_path, monkeypatch):
     build, roots, cfg = weather
     net = build()
     with torch.no_grad():
-        net.local.weight0.normal_(std=.01)
-        net.advice.weight.normal_(std=.01)
+        for value in (net.local.weight0, net.advice.weight, net.lift.B):
+            value.normal_(std=.01)
     cfg['period'] = dict(start='2018-01-01T00', validation='2018-01-02T00', stop='2018-01-03T00')
     checkpoint.save(tmp_path / 'base.pt', net, dict(cfg, architecture=net.arch), {})
     cfg['architecture'] = dict(net.arch, core_detail=8)
@@ -395,8 +395,8 @@ def test_a_trained_network_can_get_the_estimate(weather, tmp_path, monkeypatch):
     args = dict(base=tmp_path / 'base.pt', atlas=None, grid=None, relief=None, mode='joint')
     made, reports, learned = train._initialize(SimpleNamespace(**args, fine=roots[1]), cfg, data, ids)
     assert calls == [(16, [1], cfg['training']['detail_updates'])] and set(reports) == {'detail'}
-    # The rest is the trained network with its first guess and its longest rollout.
-    assert learned == cfg['training']['curriculum'][-1]['steps']
+    # The rest is the trained network with its first guess and the reach of its rollouts.
+    assert learned == 30
     old, new = net.state_dict(), made.state_dict()
     assert all(torch.equal(v, new[k]) for k, v in old.items()) and (made.detail.weight == .5).all()
     with pytest.raises(ValueError, match='--fine'):
