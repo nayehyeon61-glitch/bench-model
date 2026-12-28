@@ -158,15 +158,53 @@ class HierarchicalMoE(nn.Module):
 
 
 class WideLayer(nn.Module):
-    """One feed-forward layer that every token uses in full."""
+    """One feed-forward layer that every token uses in full.
 
-    def __init__(self, width, hidden, linear_factory):
+    With `signals` above zero every hidden unit has receptors for the signals
+    of the Generator. They make it louder or silent, between twice and none of
+    its activation. They start at zero, which changes nothing.
+    """
+
+    def __init__(self, width, hidden, linear_factory, signals=0):
         super().__init__()
         self.up = linear_factory(width, hidden)
         self.down = linear_factory(hidden, width)
+        self.receptors = None
+        if signals:
+            self.receptors = nn.Linear(signals, hidden, bias=False)
+            nn.init.zeros_(self.receptors.weight)
 
-    def forward(self, x, lead):
-        return self.down(F.silu(self.up(x, lead)), lead)
+    def forward(self, x, lead, signals=None):
+        active = F.silu(self.up(x, lead))
+        if signals is not None:
+            active = active * (1 + self.receptors(signals).tanh())
+        return self.down(active, lead)
+
+
+class Generator(nn.Module):
+    """A small network that makes a network of its own for every cell of the globe.
+
+    It reads the latent field before stage A, which holds the weather, the
+    place, the season and the noise of the member, and sends a few signals to
+    the wide layers of all four stages. Their hidden units answer by their
+    receptors. So what one cell of the globe passes through is
+    down * diag(1 + tanh(R s)) * silu(up x), a network that the signals s
+    choose there and then. This is a hypernetwork (Ha, Dai and Le, 2016) with
+    a code per hidden unit. With units that divide (aerofno.v3.growth) it is
+    also the gate of a mixture of experts that grows (Waterhouse and Robinson,
+    1995): two daughters with opposite receptors share the globe between them.
+    """
+
+    def __init__(self, width, signals, linear_factory):
+        super().__init__()
+        self.norm = nn.LayerNorm(width)
+        self.hear = linear_factory(width, 2 * signals)
+        self.tell = linear_factory(2 * signals, signals)
+        # Signals of one size, like the normalized inputs of the units.
+        self.even = nn.LayerNorm(signals, elementwise_affine=False)
+
+    def forward(self, h, lead):
+        return self.even(self.tell(F.silu(self.hear(self.norm(h), lead)), lead))
 
 
 class Modulation(nn.Module):

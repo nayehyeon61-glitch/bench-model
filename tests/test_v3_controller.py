@@ -182,7 +182,7 @@ def test_the_controller_runs_by_itself(tiny, tmp_path):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(cfg))
     args = dict(data=tmp_path, base=tmp_path / 'base.pt', join=[], config=config, networks=3, jobs=2, cases=4, km=1000.,
-                pull=.02, tolerance=0., alike=.98, outside=.25, device='cpu')
+                pull=.02, tolerance=0., alike=.98, outside=.25, divide=0, limit=None, device='cpu')
     out = tmp_path / 'shared'
     controller.run(argparse.Namespace(**args, out=out, rounds=1))
     told = json.loads((out / 'controller.json').read_text())['history']

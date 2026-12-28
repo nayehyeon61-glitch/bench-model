@@ -16,6 +16,10 @@ refine, coarsen):
 * create: where two networks err alike, more copies would do the same. The
   controller then trains one with new weights.
 
+With --divide the networks also grow from below: the hidden units of a clone
+divide where the loss of its own part of the globe asks for it, before the
+clone is trained (aerofno.v3.growth).
+
 The networks differ only in their trained layers. The dynamical core and the
 regressions of the first guess run once for all of them, so a further network
 adds little to the cost of a forecast.
@@ -36,10 +40,9 @@ import sys
 import numpy as np
 import torch
 
-from . import checkpoint
+from . import checkpoint, growth
 from .data import Archive
 from .dynamics import RADIUS
-from .model import SphereForecast
 from .objective import channel_weights
 
 SHARED = ('share', 'memory.', 'twins.')  # entries of the state that do not belong to the first guess
@@ -55,10 +58,7 @@ def sets(net):
 
 def build(net, chosen, share=None):
     """A model with the first guess of `net` and the given sets of trained layers."""
-    arch = dict(net.arch, networks=len(chosen))
-    made = SphereForecast(arch, net.latitude.cpu().numpy(), net.longitude.cpu().numpy(), net.static.cpu(),
-                          net.regions.cpu(), {k: getattr(net, k).cpu() for k in checkpoint.STATS},
-                          None if net.relief is None else net.relief.cpu())
+    made = checkpoint.like(net, dict(net.arch, networks=len(chosen)))
     state = made.state_dict()
     names = net.trained()
     state.update({k: v for k, v in net.state_dict().items()
@@ -71,8 +71,17 @@ def build(net, chosen, share=None):
     return made.to(net.area.device).eval()
 
 
+def matched(nets):
+    """All networks of several models one by one, with idle units that make every one as wide as the widest."""
+    single = [build(net, [layers]) for net in nets for layers in sets(net)]
+    sizes = [max(v) for v in zip(*(growth.widths(net) for net in single))]
+    return [growth.pad(net, sizes) for net in single]
+
+
 def join(nets):
     """One model with all networks of several models, in equal parts. They must share the first guess."""
+    if any(net.arch['hidden'] != nets[0].arch['hidden'] for net in nets):
+        nets = matched(nets)
     first = nets[0]
     names = first.trained()
     guess = {k: v for k, v in first.state_dict().items() if k.split('.')[0] not in names and not k.startswith(SHARED)}
@@ -88,10 +97,7 @@ def fresh(net, seed):
     """New trained layers around the first guess of `net`."""
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        made = SphereForecast(dict(net.arch, networks=1), net.latitude.cpu().numpy(), net.longitude.cpu().numpy(),
-                              net.static.cpu(), net.regions.cpu(),
-                              {k: getattr(net, k).cpu() for k in checkpoint.STATS},
-                              None if net.relief is None else net.relief.cpu())
+        made = checkpoint.like(net, dict(net.arch, networks=1))
     return build(net, sets(made))
 
 
@@ -221,6 +227,8 @@ def plan(net, density, report, settings, seed):
     inside = mark(smooth(density[busiest], net.latitude.cpu().numpy(), settings['km']), area)
     report.update(action='clone', parent=busiest, marked_area=round(float((inside * area).sum() / area.sum()), 4))
     parent = build(net, [sets(net)[busiest]])
+    if isinstance(net.arch['hidden'], list):
+        parent = growth.strip(parent)
     rest = settings['outside']
     return [(parent, torch.where(cells, 1., rest)) for cells in (inside, ~inside)]
 
@@ -260,13 +268,14 @@ def train(jobs, args, cfg, folder):
 def run(args):
     settings = dict(networks=args.networks, km=args.km, pull=args.pull, tolerance=args.tolerance, alike=args.alike,
                     outside=args.outside)
-    if (min(args.networks, args.cases, args.jobs) < 1 or args.rounds < 0 or not 0 < args.outside <= 1
-            or min(args.km, args.pull) <= 0 or args.tolerance < 0):
+    if (min(args.networks, args.cases, args.jobs) < 1 or min(args.rounds, args.divide) < 0
+            or not 0 < args.outside <= 1 or min(args.km, args.pull) <= 0 or args.tolerance < 0):
         raise ValueError('Expected positive counts, widths and weights')
     loaded = [checkpoint.load(path) for path in (args.base, *args.join)]
     nets, cfg = [net for net, _ in loaded], loaded[0][1]
     recipe = json.loads(args.config.read_text()) if args.config else cfg
-    if args.rounds and {**recipe['architecture'], 'networks': 1} != {**cfg['architecture'], 'networks': 1}:
+    free = dict(networks=1, hidden=0)
+    if args.rounds and {**recipe['architecture'], **free} != {**cfg['architecture'], **free}:
         raise ValueError('The configuration must have the architecture of the base model')
     data = Archive(args.data)
     checkpoint.same_grid(nets[0], data.lat, data.lon)
@@ -292,7 +301,14 @@ def run(args):
         folder = args.out / f'round{turn}'
         folder.mkdir()
         jobs = plan(net, density, report, settings, recipe['training']['seed'] + 1000 * turn)
-        print(json.dumps({k: report[k] for k in ('action', 'parent', 'marked_area') if k in report}), flush=True)
+        if args.divide and report['action'] == 'clone':
+            listened = growth.listeners(data, p, args.cases)
+            grown = [growth.cycle(child.to(args.device), data, listened, recipe, args.divide, args.limit,
+                                  focus.to(args.device)) for child, focus in jobs]
+            report['growth'] = [seen for _, seen in grown]
+            jobs = [(child, focus) for (child, _), (_, focus) in zip(grown, jobs)]
+        print(json.dumps({k: report[k] for k in ('action', 'parent', 'marked_area', 'growth') if k in report}),
+              flush=True)
         added = train(jobs, args, recipe, folder)
         net, density, report = settle(join([net.cpu(), *added]), f'round {turn}')
 
@@ -314,6 +330,8 @@ def main():
                         help='Drop a network if the square error of the blend rises by no more than this share')
     parser.add_argument('--alike', type=float, default=.98, help='Error correlation from which copies are not worth it')
     parser.add_argument('--outside', type=float, default=.25, help='Loss weight of the cells that a clone is not meant for')
+    parser.add_argument('--divide', type=int, default=0, help='Hidden units of a clone that may divide before its training')
+    parser.add_argument('--limit', type=int, help='Hidden units of a clone above which others die. Default: none dies')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     run(parser.parse_args())
 

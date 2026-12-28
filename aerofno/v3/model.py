@@ -14,7 +14,7 @@ from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, RELIEF, _axes, channels
 from .detail import Detail, halves
-from .experts import HierarchicalMoE, Modulation, WideLayer
+from .experts import Generator, HierarchicalMoE, Modulation, WideLayer
 from .links import Links, blocks
 from .local import LocalPropagator, geocyclic
 from .noise import Memory, SphereNoise
@@ -48,7 +48,9 @@ class Stage(nn.Module):
         self.project=linear(d+20,d)
         self.dense=cfg['trunk']=='dense'
         if self.dense:
-            self.wide=WideLayer(d,cfg['hidden'],linear)
+            hidden=cfg['hidden']
+            # A list gives every stage a width of its own, as the division of units makes it (growth.py).
+            self.wide=WideLayer(d,hidden[index] if isinstance(hidden,list) else hidden,linear,cfg['signals'])
             noises=len(cfg['noise_lengths_km'])
             few=partial(linear,rank=min(cfg['rank'],noises),bias=False)
             self.modulation=Modulation(d,noises,cfg['seasonal_routing'],few)
@@ -66,7 +68,7 @@ class Stage(nn.Module):
         self.near=nn.Conv2d(self.few.out_features,width,kernel,bias=False)
         nn.init.zeros_(self.near.weight)
 
-    def forward(self,h,pool,regions,lead,season=None,tilt=None,noise=None,globe=None):
+    def forward(self,h,pool,regions,lead,season=None,tilt=None,noise=None,globe=None,signals=None):
         b,n,m,d=h.shape
         x=self.norm(h)
         if self.dense:
@@ -85,7 +87,7 @@ class Stage(nn.Module):
         shared=h+.5*F.silu(self.project(features,lead))+.15*update.view_as(h)
         if self.dense:
             # No routing, hence no balance loss.
-            return shared+self.moe_gain.tanh()*self.wide(x,lead),h.new_zeros(())
+            return shared+self.moe_gain.tanh()*self.wide(x,lead,signals),h.new_zeros(())
         residual,aux=self.moe(x,regions,lead,season,tilt)
         return shared+self.moe_gain.tanh()*residual,aux
 
@@ -134,6 +136,10 @@ class SphereForecast(nn.Module):
     state that entered the first pass and the state that left the previous
     one, each with its own RMS normalization, in equal parts. The concepts are
     stated in the last pass.
+
+    With `signals` above zero a small Generator chooses for every cell of the
+    globe, from the weather, the place, the season and the noise there, how
+    loud every hidden unit of the dense trunk is.
 
     With `networks` above one there are that many sets of trained layers
     around one first guess. The forecast blends what they add to it. `share`
@@ -284,6 +290,11 @@ class SphereForecast(nn.Module):
                 raise ValueError('core_detail estimates what a core beyond the grid starts from: raise core_truncation')
             self.core.read_finer(halves(lat),2*w)
             self.detail=Detail(lat,w,cfg['core_detail']).requires_grad_(False)
+        self.generator=None
+        if cfg['signals']:
+            if not self.stages[0].dense:
+                raise ValueError("signals reach the hidden units of the 'dense' trunk")
+            self.generator=Generator(d,cfg['signals'],linear)
         self.twins=nn.ModuleList()
         if type(cfg['networks']) is not int or cfg['networks']<1 or (cfg['networks']>1 and self.named):
             raise ValueError('networks must be a positive integer, and one of them with a concept layer')
@@ -442,9 +453,9 @@ class SphereForecast(nn.Module):
         x=torch.cat((bottom,x,top),2)
         return layer(torch.cat((x[...,-1:],x,x[...,:1]),3)).permute(0,2,3,1)
 
-    def _stage(self,part,i,h,lead,season,noise):
+    def _stage(self,part,i,h,lead,season,noise,signals):
         globe=(self.block_pool,self.block_distance) if self.arch['links'] else None
-        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe)
+        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe,signals)
         if self.use_checkpoint and self.training and torch.is_grad_enabled():
             return checkpoint(part.stages[i],*args,use_reentrant=False)
         return part.stages[i](*args)
@@ -509,7 +520,8 @@ class SphereForecast(nn.Module):
                     h=h+part.advice(gap.permute(0,2,3,1),lead)
                 if noise is not None:
                     h=h+part.stir(noise,lead)
-                h,loss_a=self._stage(part,0,h,lead,season,noise)
+                signals=part.generator(h,lead) if self.generator is not None else None
+                h,loss_a=self._stage(part,0,h,lead,season,noise,signals)
                 with half(enabled=False):
                     waves=part.sphere(h[...,:self.harm].permute(0,3,1,2)).permute(0,2,3,1)
                 h=h+part.longwave(waves,lead)+.7*part.mix(self._stencil(part.spatial,h),lead)
@@ -519,7 +531,7 @@ class SphereForecast(nn.Module):
                 for turn in range(self.loops):
                     if turn:
                         h=.5*(part.entry_norm(entry)+part.loop_norm(h))
-                    h,loss=self._stage(part,1,h,lead,season,noise)
+                    h,loss=self._stage(part,1,h,lead,season,noise,signals)
                     loss_b=loss_b+loss if turn else loss
                     if self.named and turn==self.loops-1:
                         # The first guess already implies a value of every concept. The latent adds to it.
@@ -535,12 +547,12 @@ class SphereForecast(nn.Module):
                             delta=(advected-current[:,5:])/self.scale[5:]
                         moved=.32*part.paths(delta.clamp(-3,3).permute(0,2,3,1),lead)
                     h=h+moved
-                    h,loss=self._stage(part,2,h,lead,season,noise)
+                    h,loss=self._stage(part,2,h,lead,season,noise,signals)
                     loss_c=loss_c+loss if turn else loss
                 if self.loops>1:
                     loss_b,loss_c=loss_b/self.loops,loss_c/self.loops
                 h=h+.6*self._stencil(part.spatial2,F.silu(h))
-                h,loss_d=self._stage(part,3,h,lead,season,noise)
+                h,loss_d=self._stage(part,3,h,lead,season,noise,signals)
                 norm,expand,activation,readout=part.final
                 hidden=expand(norm(h),lead)
                 if noise is not None:

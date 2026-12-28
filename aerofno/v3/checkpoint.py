@@ -15,7 +15,8 @@ STATS = ('background', 'scale', 'rho')
 # Architecture keys that later versions added, with the value that leaves the feature out.
 LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='float32', local_kernel=0,
              local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
-             places=0, core_truncation=0, core_step=1800, core_drag=0, core_detail=0, networks=1)
+             places=0, core_truncation=0, core_step=1800, core_drag=0, core_detail=0, networks=1,
+             signals=0)
 
 
 def digest(path):
@@ -73,6 +74,13 @@ def load(path, adapter=None):
                          {k: s[k] for k in STATS}, s.get('relief'))
     net.load_state_dict(s, strict=True)
     return net.eval(), cfg
+
+
+def like(net, arch):
+    """A new network of the given architecture on the grid and with the normalization of `net`."""
+    return SphereForecast(arch, net.latitude.cpu().numpy(), net.longitude.cpu().numpy(), net.static.cpu(),
+                          net.regions.cpu(), {k: getattr(net, k).cpu() for k in STATS},
+                          None if net.relief is None else net.relief.cpu())
 
 
 def with_core(net, arch, relief=None):

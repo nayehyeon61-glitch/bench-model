@@ -37,13 +37,17 @@ def validate_config(cfg):
         raise ValueError('concepts must be distinct channel names and concept_teacher a share in [0,1]')
     for group, key in ((t, 'detach_every'), (t, 'warmup'), (a, 'noise_pairs'), (a, 'propagator_modes'),
                        (a, 'local_components'), (a, 'local_kernel'), (a, 'cell_components'), (a, 'links'),
-                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail')):
+                       (a, 'places'), (a, 'core_truncation'), (a, 'core_detail'), (a, 'signals')):
         if type(group[key]) is not int or group[key] < 0:
             raise ValueError(f'{key} must be a nonnegative integer')
     if any(type(v) is not bool for v in (a['seasonal_routing'], a['sparse'], t['extend_knots'])):
         raise ValueError('seasonal_routing, sparse and extend_knots must be true or false')
     if a['trunk'] not in ('routed', 'dense') or a['precision'] not in ('float32', 'bf16'):
         raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
+    hidden = a['hidden'] if isinstance(a['hidden'], list) else [a['hidden']]
+    if any(type(v) is not int or v < 1 for v in hidden) or (
+            isinstance(a['hidden'], list) and (len(hidden) != 4 or a['trunk'] != 'dense')):
+        raise ValueError("hidden must be a positive integer, or one for every stage of the 'dense' trunk")
     if type(a['loops']) is not int or not 1 <= a['loops'] <= 8:
         raise ValueError('loops must be an integer in 1..8')
     counts = [t[k] for k in ('batch','validation_cases','normalization_frames','propagator_frames',
