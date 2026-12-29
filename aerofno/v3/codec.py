@@ -1,7 +1,9 @@
 """Differentiable state transformations and train-only normalization."""
+from functools import partial
+
 import numpy as np
 import torch
-from .data import C,clock
+from .data import C,READERS,clock,read_ahead
 
 
 def area_weights(lat,width):
@@ -66,33 +68,35 @@ def reconcile_poles(x, longitude, *, single_draw=False):
     return torch.cat((rings[:, :, :1], x[:, :, 1:-1], rings[:, :, 1:]), 2)
 
 
-def _pairs(archive,ids):
+def _pairs(archive,ids,device):
     """Yield two consecutive transformed-ready analyses and their calendar terms."""
-    for i in ids:
+    def read(i):
         pair=torch.from_numpy(np.array(archive.state[i-1:i+1],copy=True))
         if not torch.isfinite(pair).all():
             raise ValueError('Nonfinite training analysis')
-        yield pair,clock(archive.time[i-1:i+1]).double()
+        return pair,clock(archive.time[i-1:i+1]).double()
+    for pair,terms in read_ahead((partial(read,i) for i in ids),READERS):
+        yield pair.to(device),terms.to(device)
 
 
-def _climatology(archive,ids):
+def _climatology(archive,ids,device):
     """Least-squares fit of the eight calendar terms at every cell: [8,C,H,W]."""
     h,w=len(archive.lat),len(archive.lon)
-    gram=torch.zeros(8,8,dtype=torch.float64)
-    moment=torch.zeros(8,C,h,w,dtype=torch.float64)
-    for pair,terms in _pairs(archive,ids):
+    gram=torch.zeros(8,8,dtype=torch.float64,device=device)
+    moment=torch.zeros(8,C,h,w,dtype=torch.float64,device=device)
+    for pair,terms in _pairs(archive,ids,device):
         gram+=terms.T@terms
         for block in range(0,h,16):
             sl=slice(block,block+16)
             moment[:,:,sl]+=torch.einsum('tf,tchw->fchw',terms,transform(pair[:,:,sl]).double())
-    if not torch.linalg.cond(gram)<1e4:
+    if not torch.linalg.cond(gram.cpu())<1e4:
         raise ValueError('The sampled training frames do not resolve the annual and 00/12 UTC cycles. '
                          'Train on at least one full year or set training.climatology to "constant"')
     return torch.linalg.solve(gram,moment.flatten(1)).unflatten(1,(C,h,w))
 
 
 @torch.no_grad()
-def fit_stats(archive,ids,count,harmonic=False):
+def fit_stats(archive,ids,count,harmonic=False,device='cpu'):
     """Background, anomaly scale and 12 h lag correlation, from training pairs only.
 
     The background is one constant per channel, or with harmonic=True a
@@ -100,13 +104,14 @@ def fit_stats(archive,ids,count,harmonic=False):
     00/12 UTC difference with its annual cycle, as given by data.clock.
     The scale and the lag correlation of the anomalies are one value per
     channel. A harmonic background takes 8 values per cell and channel.
+    The sums are taken on `device`, which needs float64. The result is on the host.
     """
     ids=ids[np.linspace(0,len(ids)-1,min(len(ids),count),dtype=int)]
-    w=area_weights(archive.lat,len(archive.lon)).double()
+    w=area_weights(archive.lat,len(archive.lon)).double().to(device)
     w=w/w.sum()
-    beta=_climatology(archive,ids) if harmonic else None
-    sums=torch.zeros(5,C,dtype=torch.float64)
-    for pair,terms in _pairs(archive,ids):
+    beta=_climatology(archive,ids,device) if harmonic else None
+    sums=torch.zeros(5,C,dtype=torch.float64,device=device)
+    for pair,terms in _pairs(archive,ids,device):
         # Sum over strips to avoid multiple full-resolution float64 copies.
         for block in range(0,len(archive.lat),16):
             sl=slice(block,block+16)
@@ -122,5 +127,5 @@ def fit_stats(archive,ids,count,harmonic=False):
     var=((xx+yy)*.5-mean.square()).clamp_min(1e-12)
     rho=((xy-x*y)/((xx-x*x).clamp_min(1e-12)*(yy-y*y).clamp_min(1e-12)).sqrt()).clamp(.01,.997)
     background=beta.flatten(1).float() if harmonic else mean.float()[:,None,None]
-    return {'background':background,'scale':var.sqrt().float()[:,None,None],
-            'rho':rho.float()[:,None,None]}
+    return {'background':background.cpu(),'scale':var.sqrt().float()[:,None,None].cpu(),
+            'rho':rho.float()[:,None,None].cpu()}

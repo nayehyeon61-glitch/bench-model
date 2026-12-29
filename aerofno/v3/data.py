@@ -5,6 +5,8 @@ state.npy uses [time, channel, latitude, longitude], float32 and SI units.
 The rain channel is accumulation in metres during the preceding 12 hours.
 """
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
@@ -18,6 +20,7 @@ REGIONS = ("Asia", "Europe", "Africa", "North America", "South America", "Oceani
            "Antarctica", "Pacific", "Atlantic", "Indian", "Arctic", "Southern")
 DT = np.timedelta64(12, "h")
 RELIEF = 1800  # m, the unit of the surface height in the last field of the static geography
+READERS = 4  # threads that read analyses for the fits while the numbers before them are worked on
 
 
 def channels():
@@ -163,6 +166,55 @@ class Archive:
                 raise ValueError("Target surface pressure must be in Pa")
             pressure = torch.from_numpy(ps).unsqueeze(2)
         return torch.from_numpy(x), phases, pressure
+
+
+    def targets(self, ids):
+        """The states [B,83,H,W] that verify a forecast, and their surface pressure [B,1,H,W] or None."""
+        # Integer-array indexing makes a writable copy of just this valid time.
+        x = self.state[ids]
+        if not np.isfinite(x).all():
+            raise ValueError('Nonfinite target in archive')
+        ps = None
+        if self.surface is not None:
+            p = self.surface[ids]
+            if not np.isfinite(p).all() or p.min() < 10000 or p.max() > 120000:
+                raise ValueError('Expected surface pressure in Pa')
+            ps = torch.from_numpy(p).unsqueeze(1)
+        return torch.from_numpy(x), ps
+
+
+class Window:
+    """All that one batch of rollouts reads: the two analyses of every start, its targets and the stored core forecast.
+
+    With pin=True the tensors lie in page-locked memory. A GPU copies them
+    from there while the processor goes on.
+    """
+
+    def __init__(self, archive, ids, steps, pin=False):
+        self.ids = np.atleast_1d(np.asarray(ids))
+        put = (lambda x: x if x is None else x.pin_memory()) if pin else (lambda x: x)
+        self.pair = put(archive.batch(self.ids, 0)[0])
+        self.outlook = put(archive.stored_outlook(self.ids))
+        self.targets = [tuple(map(put, archive.targets(self.ids + k))) for k in range(1, _steps(steps) + 1)]
+
+
+def read_ahead(jobs, count):
+    """Yield the result of every callable in `jobs`, in order. Threads work on the next `count` of them meanwhile."""
+    if count < 1:
+        yield from (job() for job in jobs)
+        return
+    with ThreadPoolExecutor(count) as pool:
+        waiting = deque()
+        try:
+            for job in jobs:
+                waiting.append(pool.submit(job))
+                if len(waiting) > count:
+                    yield waiting.popleft().result()
+            while waiting:
+                yield waiting.popleft().result()
+        finally:
+            for task in waiting:
+                task.cancel()
 
 
 def _geometry(static, regions, lat, lon):

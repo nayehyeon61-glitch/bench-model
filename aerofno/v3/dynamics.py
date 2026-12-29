@@ -24,10 +24,12 @@ A core that is finer than the archive (scales.py) can take the start of these
 forecasts from a second archive on finer cells.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
 
 import numpy as np
 import torch
@@ -49,6 +51,22 @@ COURANT = .95  # Waves that the strongest wind of a layer carries further than t
 HUMID, CONDENSATION = .8, 2 * 3600.  # relative humidity above which water condenses, and how fast
 LAST = 4  # steps whose vertical motion is averaged
 ROWS = 24  # latitude rows that a processor works on at a time
+
+
+@contextmanager
+def full_products():
+    """Matrix products of float32 with all their bits, also in a training that allows TF32 (--tf32).
+
+    TF32 rounds the factors to 10 bits. A network does not notice, but the
+    core and the regressions of the first guess lose small differences of
+    large numbers: the error of the core's 12 h geopotential doubles.
+    """
+    rounded = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = rounded
 
 
 def legendre(mu, truncation):
@@ -447,6 +465,7 @@ class Core(nn.Module):
         starts = [None] * len(now) if finer is None else finer.split(1)
         return torch.cat([self._forecast(*pair) for pair in zip(now.split(1), starts)])
 
+    @full_products()
     def _forecast(self, now, finer):
         n = len(LEVELS)
         with torch.autocast(now.device.type, enabled=False):
@@ -539,6 +558,10 @@ def write(core, archive, root, start, stop, batch, finer=None):
             raise ValueError("The stored forecasts started from analyses on other cells. Remove outlook.npy first")
     out = np.lib.format.open_memmap(path, mode="r+")
     first, last = archive.time.searchsorted([np.datetime64(start), np.datetime64(stop)])
+    missing = (last - first) * out[0].nbytes - path.stat().st_blocks * 512
+    if missing > shutil.disk_usage(root).free:
+        # The operating system kills a program that writes to a sparse file on a full disk.
+        raise OSError(f"Storing the forecasts takes about {missing / 1e9:.0f} GB, more than is free in {root}")
     device = core.ground.device
     for i in range(first, last, batch):
         block = np.arange(i, min(i + batch, last))

@@ -136,7 +136,7 @@ def test_training_continues_a_base_and_extends_only_the_knots_that_it_has_not_tr
             dict(steps=1, updates=1, members=1, peak=1.), dict(steps=1, updates=1, peak=.5)]))))
         out = tmp_path / f'out{longest}'
         run(argparse.Namespace(data=tmp_path, config=config, out=out, grid=None, atlas=None, base=base, fine=None, focus=None,
-                               fit_only=False, mode='joint', device='cpu', tf32=False))
+                               fit_only=False, mode='joint', device='cpu', tf32=False, readers=2, resume=False, save_every=1, rehearse=None))
         result = checkpoint.load(out / 'model.pt')[0]
         assert not torch.equal(result.lift.weight, net.lift.weight)
         later = result.lift.B[1:]

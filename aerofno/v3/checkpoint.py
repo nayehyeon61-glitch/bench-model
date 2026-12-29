@@ -17,7 +17,7 @@ LATER = dict(concepts=[], sparse=False, loops=1, trunk='routed', precision='floa
              local_components=0, local_passes=2, cell_components=0, cell_around=6, links=0,
              places=0, core_truncation=0, core_step=1800, core_drag=0, core_detail=0, networks=1,
              signals=0, signs=False, eddies=0, eddy_steps=4, eddy_degree=15, grain=0, rest=0, extra=0, core_flow=0,
-             fine=False)
+             fine=False, mesh={})
 
 
 def digest(path):

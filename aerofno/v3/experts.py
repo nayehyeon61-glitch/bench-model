@@ -174,10 +174,13 @@ class WideLayer(nn.Module):
             self.receptors = nn.Linear(signals, hidden, bias=False)
             nn.init.zeros_(self.receptors.weight)
 
-    def forward(self, x, lead, signals=None):
+    def forward(self, x, lead, signals=None, drop=0.):
+        """drop is the dropout rate of the hidden units."""
         active = F.silu(self.up(x, lead))
         if signals is not None:
             active = active * (1 + self.receptors(signals).tanh())
+        if drop:
+            active = F.dropout(active, drop)
         return self.down(active, lead)
 
 

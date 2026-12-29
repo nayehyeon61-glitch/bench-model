@@ -26,11 +26,13 @@ global atmospheric model in the same closed form. The advected profiles are a
 nonlinear function of the state, so the forecast is linear in its weights but
 not in the state.
 """
+from functools import partial
+
 import numpy as np
 import torch
 from torch import nn
 
-from .data import C, DT, clock
+from .data import C, DT, READERS, clock, read_ahead
 
 RIDGES = (1e-4, 1e-3, 1e-2, 1e-1, 1.)
 EMBARGO = 28  # frames, 14 days, as for the propagator
@@ -151,15 +153,27 @@ class LocalPropagator(nn.Module):
 
 
 def _solve(moment, cross, count, ridge):
-    """One ridge regression per latitude row."""
-    eye = ridge * torch.eye(moment.shape[-1], dtype=torch.float64)
-    return torch.stack([torch.cholesky_solve(b.double() / count, torch.linalg.cholesky(a.double() / count + eye))
-                        for a, b in zip(moment, cross)]).float()
+    """One ridge regression for every matrix of the stack `moment`, in double precision a few at a time."""
+    eye = ridge * torch.eye(moment.shape[-1], dtype=torch.float64, device=moment.device)
+    few = max(1, 2**24 // moment.shape[-1]**2)
+    return torch.cat([torch.cholesky_solve(b.double() / count, torch.linalg.cholesky(a.double() / count + eye)).float()
+                      for a, b in zip(moment.split(few), cross.split(few))])
 
 
 def iterations(net):
     """Number of iterated forecasts that choose a ridge. A core makes each of them several times slower."""
     return 32 if net.core is None else 8
+
+
+def transitions(net, archive, ids, batch):
+    """Yield (states [B,3,83,H,W], calendar, stored core forecast) of the starts `ids`, on the device of the network."""
+    device = net.area.device
+
+    def read(block):
+        frames, phases, _ = archive.batch(block, 1)
+        return frames, phases, None if net.core is None else archive.stored_outlook(block)
+    for got in read_ahead((partial(read, ids[i:i + batch]) for i in range(0, len(ids), batch)), READERS):
+        yield [None if x is None else x.to(device) for x in got]
 
 
 @torch.no_grad()
@@ -203,33 +217,33 @@ def fit(net, archive, ids, count):
     if not len(long):
         raise ValueError("Too few training starts to select the ridge")
     long = long[np.linspace(0, len(long) - 1, min(len(long), iterations(net)), dtype=int)]
-    tool, (h, w) = net.local, net.shape
+    tool, (h, w), device = net.local, net.shape, net.area.device
     area = net.area[0, 0] / net.area.sum()
-    batch = max(1, min(16, 1_000_000 // (h * w)))
+    # The predictors of one batch take a gigabyte at the most.
+    batch = max(1, min(16, 2**28 // (h * w * max(tool.counts))))
 
     # Principal directions of the encoded column, area-weighted over the globe.
-    moment = torch.zeros(C, C, dtype=torch.float64)
+    moment = torch.zeros(C, C, dtype=torch.float64, device=device)
     sample = early[np.linspace(0, len(early) - 1, min(len(early), 256), dtype=int)]
     for i in range(0, len(sample), batch):
         frames, phases, _ = archive.batch(sample[i:i + batch], 0)
-        x = net.encode(frames[:, 1], phases[:, 1])
+        x = net.encode(frames[:, 1].to(device), phases[:, 1].to(device))
         moment += torch.einsum("bchw,bdhw,hw->cd", x, x, area).double()
     tool.axes.copy_(torch.linalg.eigh(moment)[1][:, -tool.axes.shape[1]:].flip(1).float())
 
-    def rows(block, wanted):
-        """Predictors [H, cells, count] of one pass and what the forecast before it misses."""
-        frames, phases, _ = archive.batch(block, 1)
-        old, now, after = frames.unbind(1)
-        for p, left, forecast, _ in net.passes(old, now, phases, net.stored_outlook(archive, block)):
-            if p == wanted:
-                break
-        return left, tokens(net.encode(after, phases[:, 2]) - forecast)
+    def rows(starts, wanted):
+        """Yield the predictors [H, cells, count] of one pass and what the forecast before it misses."""
+        for frames, phases, outlook in transitions(net, archive, starts, batch):
+            old, now, after = frames.unbind(1)
+            for p, left, forecast, _ in net.passes(old, now, phases, outlook):
+                if p == wanted:
+                    break
+            yield left, tokens(net.encode(after, phases[:, 2]) - forecast)
 
     def spread():
         """Root mean square error of the present first guess over the late starts, per variable."""
-        total = torch.zeros(C, dtype=torch.float64)
-        for i in range(0, len(late), batch):
-            goal = rows(late[i:i + batch], tool.active)[1]
+        total = torch.zeros(C, dtype=torch.float64, device=device)
+        for _, goal in rows(late, tool.active):
             total += (goal.double().square().sum(1) * area[:, :1].double()).sum(0)
         return (total / len(late)).sqrt()
 
@@ -240,9 +254,8 @@ def fit(net, archive, ids, count):
         broad = spread()
         for p, n in enumerate(tool.counts):
             tool.active = p + 1
-            a, b = torch.zeros(h, n, n), torch.zeros(h, n, C)
-            for i in range(0, len(early), batch):
-                left, goal = rows(early[i:i + batch], p)
+            a, b = torch.zeros(h, n, n, device=device), torch.zeros(h, n, C, device=device)
+            for left, goal in rows(early, p):
                 for j in range(h):
                     a[j].addmm_(left[j].T, left[j])
                     b[j].addmm_(left[j].T, goal[j])

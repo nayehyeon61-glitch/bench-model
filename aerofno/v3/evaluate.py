@@ -38,8 +38,10 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
         raise ValueError("Each case needs both history states and every verification time")
     members = settings["members"]
     card = Scorecard(data.time[issues], leads, members, label)
-    area = net.area.cpu()
-    rng = torch.Generator().manual_seed(0)
+    # Verified where the network is. At 1.5 degrees a processor would need longer for the scores of 50
+    # members than a GPU for their forecast.
+    device, area = net.area.device, net.area
+    rng = torch.Generator(device=device).manual_seed(0)
     drawing = bool(settings.get('start_draw'))
     if drawing and finer is None:
         raise ValueError('Members that start from draws around the analysis need the analyses on finer cells (--fine)')
@@ -54,8 +56,8 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
             if k in kept:
                 kept[k].append(fields)
         for j, k in enumerate(steps):
-            truth = torch.from_numpy(np.array(data.state[i + k]))
-            card.put(row, j, verify(torch.cat(kept.pop(int(k))), truth, area, rng))
+            truth = torch.from_numpy(np.array(data.state[i + k])).to(device)
+            card.put(row, j, verify(torch.cat(kept.pop(int(k))).to(device), truth, area, rng))
         print(f"{data.time[i]} done", flush=True)
     return card
 

@@ -23,6 +23,7 @@ paper's own proposal, a dictionary trained on the forecasts of a dynamical
 core, is not implemented here. The core in dynamics.py enters the regressions
 that follow this propagator with its forecast itself.
 """
+from functools import partial
 import math
 
 import numpy as np
@@ -31,7 +32,7 @@ from torch import nn
 
 from ..atlas_sphere import _harmonics, _latitude
 from .codec import area_weights, transform
-from .data import C, clock
+from .data import C, READERS, clock, read_ahead
 
 SHRINKAGES = (0., .01, .1, .3, 1.)
 EMBARGO = 28  # frames, 14 days: as between the two blocks of the paper
@@ -64,7 +65,8 @@ class Propagator(nn.Module):
         self.width, self.degree, self.count = width, degree, modes
         self.register_buffer("basis", basis.float(), persistent=False)
         self.register_buffer("analysis", analysis.float(), persistent=False)
-        self.register_buffer("valid", valid, persistent=False)
+        # Integers, not a mask: a GPU would have to count the true values of a mask at every call.
+        self.register_buffer("kept", valid.flatten().nonzero().flatten(), persistent=False)
         self.register_buffer("gain", gain.float(), persistent=False)
         self.register_buffer("modes", torch.zeros(C * n * n, modes))
         self.register_buffer("feature_scale", torch.ones(modes))
@@ -75,14 +77,14 @@ class Propagator(nn.Module):
         spectrum = torch.fft.rfft(fields.float(), norm="forward")[..., :self.degree + 1]
         parts = torch.view_as_real(spectrum.contiguous())
         coefficients = torch.einsum("bchmr,mlh->bclmr", parts, self.analysis)
-        return (coefficients[:, :, self.valid] * self.gain).flatten(1)
+        return (coefficients.flatten(2).index_select(2, self.kept) * self.gain).flatten(1)
 
     def fields(self, features):
         """Inverse of `features` for fields inside the truncation."""
         n = self.degree + 1
-        coefficients = features.new_zeros(len(features), C, n, n, 2)
-        coefficients[:, :, self.valid] = features.unflatten(1, (C, -1)) / self.gain
-        parts = torch.einsum("bclmr,mlh->bchmr", coefficients, self.basis)
+        coefficients = features.new_zeros(len(features), C, 2 * n * n).index_copy(
+            2, self.kept, features.unflatten(1, (C, -1)) / self.gain)
+        parts = torch.einsum("bclmr,mlh->bchmr", coefficients.unflatten(2, (n, n, 2)), self.basis)
         return torch.fft.irfft(torch.view_as_complex(parts.contiguous()), n=self.width, norm="forward")
 
     def forward(self, now, old, rho):
@@ -127,7 +129,7 @@ def _radius(operator):
 
 
 @torch.no_grad()
-def fit(archive, ids, stats, degree, modes, count):
+def fit(archive, ids, stats, degree, modes, count, device="cpu"):
     """Fit the propagator on training starts only: (buffers and spread, report).
 
     ids are the indices of the present frame, in time order. The first nine
@@ -135,6 +137,9 @@ def fit(archive, ids, stats, degree, modes, count):
     selects the shrinkage and the rank and measures the spread of what the
     operator leaves unexplained. The operator is then refitted on both parts
     with the selected settings.
+
+    The fields are analysed on `device`, which needs float64. The small
+    matrices of the modes are worked on by the host.
     """
     ids = np.asarray(ids)
     if ids.ndim != 1 or len(ids) < 20 or (np.diff(ids) <= 0).any() or ids[0] < 1:
@@ -144,23 +149,28 @@ def fit(archive, ids, stats, degree, modes, count):
     early, late = ids[:cut], ids[cut:]
     late = late[late - early[-1] >= EMBARGO]
     h, w = len(archive.lat), len(archive.lon)
-    tool = Propagator(archive.lat, w, degree, modes)
-    background, scale, rho = (stats[k].float() for k in ("background", "scale", "rho"))
-    area = area_weights(archive.lat, w)[0, 0]
+    tool = Propagator(archive.lat, w, degree, modes).to(device)
+    background, scale, rho = (stats[k].float().to(device) for k in ("background", "scale", "rho"))
+    area = area_weights(archive.lat, w)[0, 0].to(device)
     area = area / area.sum()
-    batch = max(1, min(64, 4_000_000 // (h * w)))
+    batch = max(1, min(64, 500_000 // (h * w)))
 
-    def encoded(frames):
+    def read(frames):
         x = torch.from_numpy(np.array(archive.state[frames], copy=True))
         if not torch.isfinite(x).all():
             raise ValueError("Nonfinite training analysis")
+        return x, clock(archive.time[frames])
+
+    def encoded(x, terms):
         climate = background
         if background.ndim == 2:
-            climate = (clock(archive.time[frames]) @ background).reshape(-1, C, h, w)
-        return (transform(x) - climate) / scale
+            climate = (terms.to(device) @ background).reshape(-1, C, h, w)
+        return (transform(x.to(device)) - climate) / scale
 
-    def spectral(frames):
-        return torch.cat([tool.features(encoded(frames[i:i + batch])) for i in range(0, len(frames), batch)])
+    def spectral(frames, reduce=lambda x: x):
+        """Coefficients of the states `frames`, or what `reduce` makes of those of a batch."""
+        jobs = (partial(read, frames[i:i + batch]) for i in range(0, len(frames), batch))
+        return torch.cat([reduce(tool.features(encoded(*got))) for got in read_ahead(jobs, READERS)])
 
     sample = early[::-(-len(early) // POD_STATES)]
     if modes > len(sample) or not len(late):
@@ -174,8 +184,7 @@ def fit(archive, ids, stats, degree, modes, count):
     del states
 
     frames = np.unique(np.concatenate((ids - 1, ids, ids + 1)))
-    series = torch.cat([tool.features(encoded(frames[i:i + batch])) @ tool.modes
-                        for i in range(0, len(frames), batch)]).double()
+    series = spectral(frames, lambda x: x @ tool.modes).double().cpu()
 
     def rows(starts, shift):
         return series[np.searchsorted(frames, starts + shift)]
@@ -214,10 +223,10 @@ def fit(archive, ids, stats, degree, modes, count):
 
     # Out of sample: the operator of the first part, read on grid cells of the last part.
     tool.operator.copy_(operator.float())
-    squares = torch.zeros(2, C, dtype=torch.float64)
+    squares = torch.zeros(2, C, dtype=torch.float64, device=device)
     for i in range(0, len(late), batch):
         block = late[i:i + batch]
-        old, now, target = (encoded(block + shift) for shift in (-1, 0, 1))
+        old, now, target = (encoded(*read(block + shift)) for shift in (-1, 0, 1))
         damped = target - rho * now
         for total, residual in zip(squares, (damped, damped - tool(now, old, rho))):
             total += (residual.double().square() * area).sum((-2, -1)).sum(0)
@@ -233,6 +242,6 @@ def fit(archive, ids, stats, degree, modes, count):
                   fitted_starts=len(early), selection_starts=len(late), heldout_feature_error=score,
                   heldout_error_without_operator=float((held_out * rms).square().sum(1).mean()),
                   spread_over_damped_persistence=[round(float(v), 4) for v in spread / damped])
-    fitted = dict(modes=tool.modes.clone(), feature_scale=tool.feature_scale.clone(),
-                  operator=tool.operator.clone(), spread=spread.float()[:, None, None])
+    fitted = dict(modes=tool.modes.cpu(), feature_scale=tool.feature_scale.cpu(),
+                  operator=tool.operator.cpu(), spread=spread.float()[:, None, None].cpu())
     return fitted, report

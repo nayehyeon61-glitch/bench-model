@@ -233,6 +233,11 @@ def test_stored_forecasts_replace_the_first_run_of_the_core(weather, monkeypatch
 
     live, gradient = train()
     assert gradient.abs().sum() > 0
+    with monkeypatch.context() as full:
+        full.setattr(dynamics.shutil, 'disk_usage', lambda _: argparse.Namespace(free=1000))
+        with pytest.raises(OSError, match='free'):
+            dynamics.write(net.core, data, root, data.time[0], data.time[3], 2)
+    data = Archive(root)
     dynamics.write(net.core, data, root, data.time[0], data.time[3], 2)
     data = Archive(root)
     dynamics.check(net.core, data)
@@ -294,7 +299,7 @@ def test_a_trained_network_can_get_a_core(weather, tmp_path, monkeypatch):
     monkeypatch.setattr(train.local, 'fit', fit('local'))
     monkeypatch.setattr(train.cells, 'fit', fit('cells'))
     args = dict(data=root, config=config, grid=None, atlas=None, relief=None, fine=None, focus=None, fit_only=False, mode='joint',
-                device='cpu', tf32=False)
+                device='cpu', tf32=False, readers=2, resume=False, save_every=1, rehearse=None)
     train.run(argparse.Namespace(**args, out=tmp_path / 'with_core', base=tmp_path / 'base.pt'))
     assert fitted == ['drift', 'local', 'cells']
     result = checkpoint.load(tmp_path / 'with_core' / 'model.pt')[0]

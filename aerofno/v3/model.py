@@ -14,10 +14,12 @@ from .cells import CellPropagator
 from .codec import area_weights, physical, reconcile_poles, transform
 from .data import C, LEVELS, RELIEF, _axes, channels, clock
 from .detail import Detail, halves
+from .dynamics import full_products
 from .flow import NUMBERS, Flow
 from .experts import Addition, Generator, HierarchicalMoE, Modulation, Rest, WideLayer
 from .links import Links, blocks
 from .local import LocalPropagator, geocyclic
+from .mesh import Mesh, settings as mesh_settings
 from .noise import Memory, SphereNoise
 from .propagator import Propagator
 from .scales import FineCore, make_core
@@ -61,7 +63,7 @@ class Stage(nn.Module):
                                     cfg['top_groups'],cfg['top_experts'],cfg['chunk'],linear,
                                     cfg['seasonal_routing'])
         self.moe_gain=nn.Parameter(torch.tensor(.1))
-        self.near=self.links=None
+        self.near=self.links=self.mesh=None
 
     def reach(self,width,kernel,poles):
         """Add the local mixing. It starts at zero, so the stage starts as without it."""
@@ -70,7 +72,7 @@ class Stage(nn.Module):
         self.near=nn.Conv2d(self.few.out_features,width,kernel,bias=False)
         nn.init.zeros_(self.near.weight)
 
-    def forward(self,h,pool,regions,lead,season=None,tilt=None,noise=None,globe=None,signals=None):
+    def forward(self,h,pool,regions,lead,season=None,tilt=None,noise=None,globe=None,signals=None,drop=0.):
         b,n,m,d=h.shape
         x=self.norm(h)
         if self.dense:
@@ -80,6 +82,8 @@ class Stage(nn.Module):
             x=x+self.near(padded).permute(0,2,3,1)
         if self.links is not None:
             x=x+self.links(x,*globe)
+        if self.mesh is not None:
+            x=x+self.mesh(x,drop)
         q,k,v=self.qkv(pool@x.flatten(1,2)+self.token,lead).chunk(3,-1)
         context=((q@k.transpose(-1,-2))*.25).softmax(-1)@v
         update=regions.flatten(0,1)@torch.einsum('brc,rcd->brd',context,self.expert)
@@ -89,7 +93,7 @@ class Stage(nn.Module):
         shared=h+.5*F.silu(self.project(features,lead))+.15*update.view_as(h)
         if self.dense:
             # No routing, hence no balance loss.
-            return shared+self.moe_gain.tanh()*self.wide(x,lead,signals),h.new_zeros(())
+            return shared+self.moe_gain.tanh()*self.wide(x,lead,signals,drop),h.new_zeros(())
         residual,aux=self.moe(x,regions,lead,season,tilt)
         return shared+self.moe_gain.tanh()*residual,aux
 
@@ -176,6 +180,10 @@ class SphereForecast(nn.Module):
     latent field, those beyond total wavenumber `eddy_degree`, through the 12
     hours in `eddy_steps` short steps, between stages B and C.
 
+    With `mesh` every stage has a transformer on tiles of cells that spans the
+    globe (aerofno.v3.mesh). A grid much finer than 5.6 degrees needs it,
+    because the convolutions there reach less far.
+
     With `networks` above one there are that many sets of trained layers
     around one first guess. The forecast blends what they add to it. `share`
     holds the part of each of them, per variable and cell. Together the parts
@@ -188,6 +196,8 @@ class SphereForecast(nn.Module):
         self.arch=dict(cfg)
         self.poles=bool(np.isclose(lat[0],-90.,rtol=0,atol=2e-5))
         self.use_checkpoint=cfg['checkpoint_stages']
+        # Share of the hidden units that a training update without noise leaves out. The trainer sets it.
+        self.drop=0.
         if cfg['trunk'] not in ('routed','dense') or cfg['precision'] not in ('float32','bf16'):
             raise ValueError("trunk must be 'routed' or 'dense' and precision 'float32' or 'bf16'")
         # Half precision covers the trunk only. The first guess and the readout stay in float32.
@@ -305,6 +315,10 @@ class SphereForecast(nn.Module):
             self.register_buffer('block_distance',distance,persistent=False)
             for stage in self.stages:
                 stage.links=Links(d,cfg['links'],len(pool))
+        mesh=mesh_settings(cfg)
+        if mesh:
+            for stage in self.stages:
+                stage.mesh=Mesh(d,lat,lon,self.poles,mesh)
         if cfg['places']:
             if not self.stages[0].dense:
                 raise ValueError("places belong to the modulation of the 'dense' trunk")
@@ -401,6 +415,7 @@ class SphereForecast(nn.Module):
             raise ValueError('This architecture has no cell corrections')
         self._adopt(self.cells,'cell',('axes','weight'),fitted)
 
+    @full_products()
     def climate(self,calendar):
         if self.background.ndim==3:
             return self.background
@@ -448,6 +463,7 @@ class SphereForecast(nn.Module):
         return self.inside(now,clock(archive.time[ids]).to(device),whole)
 
     @torch.no_grad()
+    @full_products()
     def started(self,now,season,chance=None,finer=None,amount=1.):
         """Physical forecast of the core from the state now, whose calendar terms are season, and the fine part of its start.
 
@@ -487,6 +503,7 @@ class SphereForecast(nn.Module):
         return self.started(now,season,chance)[0]
 
     @torch.no_grad()
+    @full_products()
     def inside(self,now,season,finer):
         """What an analysis on finer cells holds inside the cells beyond the estimate of the fine part.
 
@@ -501,6 +518,7 @@ class SphereForecast(nn.Module):
             true=self.detail.split(fine).permute(0,2,3,1)/self.detail.size
             return true-self.detail.estimate(self.encode(now,season).float(),season)[0]
 
+    @full_products()
     def encoded_outlook(self,ahead,calendar):
         """The physical forecast of the core in encoded coordinates, less its mean error."""
         return self.encode(ahead,calendar[:,2])-(calendar[:,2]@self.drift).view_as(ahead)
@@ -536,6 +554,7 @@ class SphereForecast(nn.Module):
         x=self.encode(now,calendar[:,1])
         return self._guess(old,now,calendar,x,x-self.encode(old,calendar[:,0]),self.outlook(now,calendar,ahead))[0]
 
+    @full_products()
     def _guess(self,old,now,calendar,x,dx,outlook=None):
         """The first guess, what it adds to damped persistence, and the profiles carried by its wind."""
         first,change=self.broad_guess(x,dx)
@@ -586,7 +605,9 @@ class SphereForecast(nn.Module):
 
     def _stage(self,part,i,h,lead,season,noise,signals):
         globe=(self.block_pool,self.block_distance) if self.arch['links'] else None
-        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe,signals)
+        # The members of an ensemble differ by their noise alone, so none of them loses units by chance.
+        drop=self.drop if self.training and noise is None else 0.
+        args=(h,self.pool,self.regions,lead,season,self.tilt if self.seasonal else None,noise,globe,signals,drop)
         if self.use_checkpoint and self.training and torch.is_grad_enabled():
             return checkpoint(part.stages[i],*args,use_reentrant=False)
         return part.stages[i](*args)

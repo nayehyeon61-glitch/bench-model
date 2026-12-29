@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from .data import C
-from .local import EMBARGO, STEPS, _iterated, iterations, neighbours
+from .local import EMBARGO, STEPS, _iterated, _solve, iterations, neighbours, transitions
 
 RIDGES = (.03, .1, .3, 1., 3.)
 SURFACE = 5
@@ -96,61 +96,64 @@ def fit(net, archive, ids, count):
         raise ValueError("Too few training starts to select the ridge")
     long = long[np.linspace(0, len(long) - 1, min(len(long), iterations(net)), dtype=int)]
     late = late[np.linspace(0, len(late) - 1, min(len(late), LATE), dtype=int)]
-    tool, (h, w) = net.cells, net.shape
+    tool, (h, w), device = net.cells, net.shape, net.area.device
     area = (net.area[0, 0] / net.area.sum()).flatten()
     batch = max(1, min(16, 1_000_000 // (h * w)))
     tool.axes.copy_(net.local.axes[:, :tool.axes.shape[1]])
     tool.weight.zero_()
     without = _iterated(net, archive, long, STEPS)
 
-    def rows(block):
-        """Predictors [cells, B, count] and what the shared first guess misses [cells, B, 83]."""
-        frames, phases, _ = archive.batch(block, 1)
-        old, now, after = frames.unbind(1)
-        forecast, inputs = net.shared_guess(old, now, phases, net.stored_outlook(archive, block))
-        goal = net.encode(after, phases[:, 2]) - forecast
-        return tool.predictors(*inputs), goal.flatten(2).permute(2, 0, 1)
+    def rows(starts):
+        """Yield the predictors [cells, B, count] and what the shared first guess misses [cells, B, 83]."""
+        for frames, phases, outlook in transitions(net, archive, starts, batch):
+            old, now, after = frames.unbind(1)
+            forecast, inputs = net.shared_guess(old, now, phases, outlook)
+            goal = net.encode(after, phases[:, 2]) - forecast
+            yield tool.predictors(*inputs), goal.flatten(2).permute(2, 0, 1)
 
     n = tool.count
-    a, b = torch.zeros(h * w, n, n), torch.zeros(h * w, n, C)
-    for i in range(0, len(early), batch):
-        left, goal = rows(early[i:i + batch])
+    a, b = torch.zeros(h * w, n, n, device=device), torch.zeros(h * w, n, C, device=device)
+    for left, goal in rows(early):
         a.baddbmm_(left.mT, left)
         b.baddbmm_(left.mT, goal)
-    held = [rows(late[i:i + batch]) for i in range(0, len(late), batch)]
+    held = list(rows(late))
 
-    def solve(ridge):
-        eye = ridge * torch.eye(n, dtype=torch.float64)
-        return torch.stack([torch.cholesky_solve(v.double() / len(early), torch.linalg.cholesky(m.double() / len(early) + eye))
-                            for m, v in zip(a, b)]).float()
-
-    def errors(weight):
+    def errors():
         """Mean square error of one step over the late starts, per cell and variable."""
-        return sum((goal - left @ weight).square().sum(1) for left, goal in held) / len(late)
+        return sum((goal - left @ tool.weight).square().sum(1) for left, goal in held) / len(late)
 
-    solved = {ridge: solve(ridge) for ridge in RIDGES}
-    left_over = {ridge: errors(weight) for ridge, weight in solved.items()}
-    chosen = torch.stack([area @ v for v in left_over.values()]).argmin(0)
-    before = errors(tool.weight)
+    def adopt(pick):
+        """Give every variable the weights of its ridge, whose place in RIDGES is in `pick`.
+
+        They are solved for whenever they are needed. On a grid of 1.5 degrees
+        the weights of all ridges would take five times 2.6 GB.
+        """
+        for k in set(pick):
+            columns = [c for c in range(C) if pick[c] == k]
+            tool.weight[..., columns] = _solve(a, b[..., columns], len(early), RIDGES[k])
+
+    before = errors()
+    left_over = []
+    for k in range(len(RIDGES)):
+        adopt([k] * C)
+        left_over.append(area @ errors())
+    chosen = torch.stack(left_over).argmin(0).tolist()
     trials = {}
     for up in range(len(RIDGES)):
-        pick = (chosen + up).clamp_max(len(RIDGES) - 1)
-        for c in range(C):
-            tool.weight[..., c] = solved[RIDGES[pick[c]]][..., c]
+        adopt([min(k + up, len(RIDGES) - 1) for k in chosen])
         trials[up] = _iterated(net, archive, long, STEPS)
         if up and trials[up] >= trials[up - 1]:
             break
     up = min(trials, key=trials.get)
     if not trials[up] < without:
         raise ValueError("The cell corrections do not improve an iterated forecast")
-    pick = (chosen + up).clamp_max(len(RIDGES) - 1)
-    for c in range(C):
-        tool.weight[..., c] = solved[RIDGES[pick[c]]][..., c]
-    after = errors(tool.weight)
+    pick = [min(k + up, len(RIDGES) - 1) for k in chosen]
+    adopt(pick)
+    after = errors()
     spread = after.sqrt().T.reshape(C, h, w)
     if not spread.isfinite().all() or (spread <= 0).any():
         raise ValueError("Degenerate spread around the cell corrections")
-    report = dict(components=tool.axes.shape[1], predictors=n, ridges=[RIDGES[i] for i in pick.tolist()],
+    report = dict(components=tool.axes.shape[1], predictors=n, ridges=[RIDGES[k] for k in pick],
                   fitted_starts=len(early), selection_starts=len(late), five_day_error=[without, trials[up]],
                   error_over_shared_guess=[round(float(v), 4) for v in ((area @ after) / (area @ before)).sqrt()])
     return dict(spread=spread, axes=tool.axes.clone(), weight=tool.weight.clone()), report

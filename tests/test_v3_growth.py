@@ -181,7 +181,7 @@ def test_a_grown_network_goes_on_training(tissue, tmp_path):
         assert sum(report['divided']) > 0 and report['loss'] > min(t['loss'] for t in report['tried'])
         train.run(argparse.Namespace(data=tmp_path, base=tmp_path / 'grown/model.pt', out=tmp_path / 'trained',
                                      config=tmp_path / 'grown/config.json', grid=None, atlas=None, relief=None,
-                                     fine=None, focus=None, fit_only=False, mode='joint', device='cpu', tf32=False))
+                                     fine=None, focus=None, fit_only=False, mode='joint', device='cpu', tf32=False, readers=2, resume=False, save_every=1, rehearse=None))
         assert growth.widths(checkpoint.load(tmp_path / 'trained/model.pt')[0]) == growth.widths(made)
         # The controller lets both clones grow, each by the signals of its own part of the globe.
         controller.run(argparse.Namespace(**args, join=[], out=tmp_path / 'shared', rounds=1, networks=3, jobs=2,

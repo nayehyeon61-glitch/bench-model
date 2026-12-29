@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from aerofno.v3.data import C
@@ -103,3 +104,53 @@ def test_forecasts_with_known_surroundings_blend_analysis_and_climatology(tiny):
     again = errors(net, data, [2], [12], settings, torch.zeros(net.shape))[0]
     torch.testing.assert_close(nothing, again)
     assert not torch.allclose(nothing, whole[0])
+
+
+def test_an_interrupted_download_continues_and_rain_is_summed_over_twelve_hours(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(Path(__file__).parents[1] / 'scripts')
+    era = load('atlas_era')
+    rng = np.random.default_rng(1)
+    values = {key: rng.random((47, *([len(era.LEVELS)] if key in era.UPPER else []), 64, 32), dtype=np.float32)
+              for key in era.VARIABLES}
+    calls = []
+
+    class Store:
+        """Frames every 6 h, in chunks of `size` frames. Reading fails at the call `dies`."""
+        size, dies = 5, None
+
+        def __init__(self, columns):
+            self.meta = {key + '/.zarray': dict(chunks=[self.size]) for key in era.VARIABLES}
+            self.dates = np.datetime64('2019-12-31T18', 'h') + 6 * np.arange(47)
+            self.lat, self.lon, self.levels = np.arange(32.), np.arange(64.), np.array(era.LEVELS)
+
+        def read(self, key, j):
+            calls.append(key)
+            if len(calls) == self.dies:
+                raise OSError('connection lost')
+            return values[key][j * self.size:(j + 1) * self.size]
+    monkeypatch.setattr(era, 'Archive', Store)
+
+    def build(name):
+        era.build(tmp_path / name, '2020-01-01', '2020-01-11T12', workers=2)
+        return np.load(tmp_path / name / 'state.npy')
+    whole = build('whole')
+    assert whole.shape == (21, C, 32, 64)
+    rain = values[era.RAIN].swapaxes(-1, -2)
+    np.testing.assert_array_equal(whole[:, 4], rain[1:42:2] + rain[0:41:2])
+    np.testing.assert_array_equal(whole[:, 5:18], values['temperature'].swapaxes(-1, -2)[1:42:2])
+    # One frame per chunk makes 231 chunks. The journal takes note after 200 of them.
+    calls.clear()
+    Store.size, Store.dies = 1, 245
+    with pytest.raises(OSError):
+        build('parts')
+    assert not (tmp_path / 'parts/state.npy').exists()
+    calls.clear()
+    Store.dies = None
+    with pytest.raises(ValueError, match='another period'):
+        era.build(tmp_path / 'parts', '2020-01-01', '2020-01-11', workers=2)
+    np.testing.assert_array_equal(build('parts'), whole)
+    assert len(calls) < 60 and not (tmp_path / 'parts/state.done').exists()
+    # A finished download is not repeated.
+    calls.clear()
+    np.testing.assert_array_equal(build('parts'), whole)
+    assert not calls

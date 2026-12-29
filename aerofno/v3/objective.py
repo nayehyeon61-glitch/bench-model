@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .data import C, DT, LEVELS, clock
+from .data import C, DT, LEVELS, Window, clock
 from .noise import Stream
 from .scores import crps
 
@@ -56,21 +56,8 @@ def ensemble_score(members, truth, area, weights, fair, factor=1):
     return ((point * area).sum((-2, -1)) * weights).sum(-1)
 
 
-def _target(archive, ids, device, masking):
-    # Integer-array indexing makes a writable copy of just this valid time.
-    x = archive.state[ids]
-    if not np.isfinite(x).all():
-        raise ValueError('Nonfinite target in archive')
-    ps = None
-    if masking and archive.surface is not None:
-        p = archive.surface[ids]
-        if not np.isfinite(p).all() or p.min() < 10000 or p.max() > 120000:
-            raise ValueError('Expected surface pressure in Pa')
-        ps = torch.from_numpy(p).unsqueeze(1).to(device)
-    return torch.from_numpy(x).to(device), ps
-
-
-def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None, focus=None, finer=None):
+def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator=None, focus=None, finer=None,
+            window=None):
     """One batch. In training mode accumulate gradients, never step the optimizer.
 
     Exactly two analyses initialize every member. Each member then follows its
@@ -96,6 +83,9 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     network whose Generator reads the fine part inside the cells is told
     from it what the issue time holds there. Later steps have no analysis:
     the members draw.
+
+    window is the data.Window of the same ids and steps, if it has been read
+    in advance.
     """
     training = net.training
     if training and (physics is None or not torch.is_grad_enabled()):
@@ -105,22 +95,26 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     fair = t['fairness'] if m > 1 else 0.
     if m < 1:
         raise ValueError('Expected at least one member')
-    # A single member in training is a deterministic forecast: it gets no noise, and its CRPS
-    # is the mean absolute error.
-    silent = training and m == 1
+    # A single member is a deterministic forecast: it gets no noise, and its CRPS is the mean absolute error.
+    silent = m == 1
     device, area = net.area.device, net.area
     counted = area if focus is None else area * focus
     ids = np.atleast_1d(ids)
     if not 1 <= steps <= 30 or (ids+steps >= len(archive.time)).any():
         raise ValueError('Missing rollout targets or invalid horizon')
-    pair, _, _ = archive.batch(ids, 0)
+    window = Window(archive, ids, steps) if window is None else window
+    if len(window.targets) != steps or not np.array_equal(window.ids, ids):
+        raise ValueError('The window was read for other starts or another horizon')
+
+    def moved(x):
+        return None if x is None else x.to(device, non_blocking=True)
     # Members of one issue time are adjacent: [B*M,83,H,W].
-    old, now = pair.to(device).repeat_interleave(m, 0).unbind(1)
+    old, now = moved(window.pair).repeat_interleave(m, 0).unbind(1)
     times = archive.time[ids, None] + np.arange(-1, steps+1)*DT
     phases = clock(times.ravel()).reshape(len(ids), steps+2, 8).to(device).repeat_interleave(m, 0)
     stream = Stream(net, len(ids)*m, steps, generator)
     # Forecasts of the dynamical core from the analyses may be stored. All members start alike.
-    ahead = net.stored_outlook(archive, ids)
+    ahead = None if net.core is None else moved(window.outlook)
     inside = None
     if ahead is not None:
         ahead = ahead.repeat_interleave(m, 0)
@@ -132,14 +126,14 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
     # runs with different first guesses optimize and report the same quantity.
     channel = channel_weights(cfg).to(device) / net.innovation.flatten()
     weights = lead_weights(cfg, steps)
-    window = t['detach_every'] or steps
+    span = t['detach_every'] or steps
     teach = t['concept_teacher'] if training and net.named else 0.
     scores = []
     subtotal = 0.
     totals = {}
     for k, weight in enumerate(weights, 1):
         calendar = phases[:, k-1:k+2]
-        y, ps = _target(archive, ids+k, device, training)
+        y, ps = map(moved, window.targets[k-1])
         encoded = net.encode(y, calendar[::m, 2])
         told = ()
         if teach:
@@ -167,7 +161,7 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
         for name, v in terms.items():
             totals[name] = totals.get(name, 0.) + weight*v.detach()
         old, now = now, pred
-        if training and (k % window == 0 or k == steps):
+        if training and (k % span == 0 or k == steps):
             if not torch.isfinite(subtotal):
                 raise FloatingPointError(f'Nonfinite training loss at {k*12}h')
             subtotal.backward()
@@ -177,7 +171,7 @@ def rollout(net, archive, ids, steps, cfg, physics=None, members=None, generator
 
 
 @torch.no_grad()
-def validate(net, archive, cases, steps, cfg, finer=None):
+def validate(net, archive, cases, steps, cfg, finer=None, members=None):
     """Fixed, held-out starts and fixed noise. Selection never uses test data."""
     net.eval()
     t = cfg['training']
@@ -185,8 +179,8 @@ def validate(net, archive, cases, steps, cfg, finer=None):
     curves = []
     for j, i in enumerate(cases):
         rng = torch.Generator(device=device).manual_seed(t['seed'] + j)
-        curves.append(rollout(net, archive, [i], steps, cfg, members=t['validation_members'], generator=rng,
-                              finer=finer)[1])
+        curves.append(rollout(net, archive, [i], steps, cfg, members=members or t['validation_members'],
+                              generator=rng, finer=finer)[1])
     per_lead = torch.stack(curves).mean(0)
     if not per_lead.isfinite().all():
         raise FloatingPointError('Nonfinite validation CRPS')
