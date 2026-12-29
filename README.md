@@ -671,7 +671,7 @@ nohup bash scripts/train_plus.sh --rehearse >> plus.log 2>&1 &
 tail -f plus.log      # 진행 상황. Ctrl+C를 눌러도 작업은 계속된다
 ```
 
-`plus.log`에 `Ready to train`이 나오면 끝난 것이다.
+`plus.log`에 `Ready to train`이 나오면 끝난 것이다. 그 위의 `All updates` 줄에 첫 망의 학습 시간과, 망이 하나 늘 때마다 더 드는 시간이 있다.
 
 ```bash
 # 3. 학습하고 2020년 68개 사례로 GenCast와 비교한다
@@ -681,7 +681,7 @@ tail -f plus.log
 
 2번이 도는 동안 3번을 시작하면 3번은 아무것도 하지 않고 끝난다. 자료는 계정 없이 받는다. 서버에서 `storage.googleapis.com`(ERA5와 지리 자료)과 `naturalearth.s3.amazonaws.com`(해안선)에 접속할 수 있어야 한다. 이 브랜치가 `main`에 합쳐진 뒤에는 `-b claude/project-thread-5i1l1x`를 뺀다.
 
-어느 단계에서 멈춰도 같은 명령을 다시 실행하면 멈춘 곳에서 이어 한다. 자료를 둘 곳은 `DATA=/nvme/era15 bash scripts/train_plus.sh`처럼 명령 앞에 적는다. 결과는 `runs/plus`에 쌓인다.
+어느 단계에서 멈춰도 같은 명령을 다시 실행하면 멈춘 곳에서 이어 한다. 일부러 멈추려면 `pkill -g $(pgrep -o -f train_plus.sh)`를 쓴다. 다시 접속한 뒤에는 `cd bench-model && . venv/bin/activate`부터 한다. 서버의 Python이 3.11보다 낮으면(Ubuntu 22.04는 3.10) `venv` 대신 `conda create -n bench python=3.12 -y && conda activate bench`로 환경을 만든다. 자료를 둘 곳은 `DATA=/nvme/era15 bash scripts/train_plus.sh`처럼 명령 앞에 적는다. 결과는 `runs/plus`에 쌓인다.
 
 망 넷을 차례로 학습한다. 첫 망이 끝나면 그 망만으로 먼저 채점하고, 넷이 모두 끝나면 묶어서 다시 채점해 두 결과를 한 표에 낸다. 망의 수는 `NETWORKS=3 bash scripts/train_plus.sh`처럼 바꾼다. 학습 도중에 멈추고 그때까지 끝난 망만 묶어 보고 싶을 때도 그 수를 적어 다시 실행하면 된다.
 
