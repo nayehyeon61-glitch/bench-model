@@ -1,0 +1,83 @@
+{
+  "settings": {
+    "networks": 4,
+    "km": 1000.0,
+    "pull": 0.02,
+    "tolerance": 0.002,
+    "alike": 0.98,
+    "outside": 0.25
+  },
+  "history": [
+    {
+      "step": "start",
+      "networks_seen": 1,
+      "error_alone": [
+        1.0
+      ],
+      "correlation": [
+        [
+          1.0
+        ]
+      ],
+      "blend": 1.0,
+      "dropped": [],
+      "kept": [
+        0
+      ],
+      "after": 1.0,
+      "load": [
+        1.0
+      ],
+      "part": [
+        1.0
+      ],
+      "action": "clone",
+      "parent": 0,
+      "marked_area": 0.3868
+    },
+    {
+      "step": "round 1",
+      "networks_seen": 3,
+      "error_alone": [
+        1.06739,
+        0.96146,
+        0.96761
+      ],
+      "correlation": [
+        [
+          1.0,
+          0.8389,
+          0.8346
+        ],
+        [
+          0.8389,
+          1.0,
+          0.9188
+        ],
+        [
+          0.8346,
+          0.9188,
+          1.0
+        ]
+      ],
+      "blend": 0.93753,
+      "dropped": [],
+      "kept": [
+        0,
+        1,
+        2
+      ],
+      "after": 0.93753,
+      "load": [
+        0.1375,
+        0.438,
+        0.4245
+      ],
+      "part": [
+        0.1558,
+        0.3876,
+        0.4566
+      ]
+    }
+  ]
+}

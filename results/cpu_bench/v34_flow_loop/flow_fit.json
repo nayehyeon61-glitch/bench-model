@@ -1,0 +1,1 @@
+{"updates": 6000, "fitted_starts": 5914, "selection_starts": 631, "crps_over_reference": 0.9908, "drawn_variance_by_fifth": [0.618, 0.776, 0.911, 1.085, 1.552], "true_variance_by_fifth": [0.654, 0.81, 0.943, 1.107, 1.545]}

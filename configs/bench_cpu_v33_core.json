@@ -1,0 +1,32 @@
+{
+  "architecture": {
+    "width": 256, "degree": 10, "harmonics": 16, "modes": 12,
+    "groups": 4, "experts": 4, "top_groups": 2, "top_experts": 2,
+    "hidden": 1024, "chunk": 4096, "checkpoint_stages": false,
+    "rank": 8, "alpha": 8.0, "knot_hours": [12,24,48,72,120,240,360],
+    "noise_degree": 24, "noise_lengths_km": [5000, 2500, 1250, 0], "noise_pairs": 6,
+    "propagator_degree": 20, "propagator_modes": 256, "seasonal_routing": true,
+    "concepts": [], "sparse": false, "loops": 1, "trunk": "dense", "precision": "bf16", "local_kernel": 5, "local_components": 32, "local_passes": 3,
+    "cell_components": 24, "cell_around": 6, "links": 0, "mesh": {}, "places": 0, "core_truncation": 31, "core_step": 1800, "core_drag": 0, "core_detail": 0, "core_flow": 0, "networks": 1, "signals": 0,
+    "signs": false, "fine": false, "eddies": 0, "eddy_steps": 4, "eddy_degree": 15, "grain": 0, "rest": 0, "extra": 0
+  },
+  "period": {"start":"2010-01-01T00","validation":"2019-01-01T00","stop":"2020-01-01T00"},
+  "training": {
+    "seed": 7001, "batch": 1, "members": 2, "fairness": 0.95,
+    "optimizer": "muon", "lr": 0.0005, "muon_lr": 0.01, "lr_floor": 0.05, "warmup": 200, "weight_decay": 0.005,
+    "grad_clip": 1.0, "sharpness": 0.0, "concept_teacher": 0.0, "detach_every": 2,
+    "validation_cases": 8, "validation_members": 4,
+    "normalization_frames": 1024, "climatology": "harmonic", "propagator_frames": 8192, "local_frames": 1643, "cell_frames": 6573, "detail_updates": 6000, "flow_updates": 6000, "extend_knots": true,
+    "pool_factors": [2, 4],
+    "curriculum": [
+      {"steps": 1, "updates": 10000, "members": 1, "peak": 0.7}, {"steps": 1, "updates": 1300, "peak": 0.4},
+      {"steps": 2, "updates": 100, "peak": 0.1}
+    ],
+    "check_every": 500,
+    "lead_weights": {"12":1.0,"24":1.0,"48":1.0,"72":1.0,"120":1.0,"240":1.0,"360":1.0},
+    "other_lead_weight": 0.25
+  },
+  "loss_channels": "graphcast",
+  "loss": {"pooled": 0.25, "balance": 0.001, "concept": 0.25, "mass": 0.001, "water": 0.001, "energy": 0.001, "hydrostatic": 0.001},
+  "forecast": {"steps":30,"members":50,"member_batch":10,"seed":1572}
+}
