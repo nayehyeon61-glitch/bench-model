@@ -38,6 +38,13 @@ score() {  # score NUMBER-OF-NETWORKS MODEL...
         --leads $LEADS $SCORED
 }
 
+mkdir -p "$OUT"
+exec 9> "$OUT/lock"
+if ! flock -n 9; then
+    echo "This script is at work in $OUT already. Start it again when that run has ended" >&2
+    exit 1
+fi
+
 say "1/6 The device"
 python - "$DEVICE" <<'PY'
 import sys
@@ -72,6 +79,7 @@ if [ ! -e "$OUT/run.json" ]; then
     train --grid "$GRID" --out "$OUT" --rehearse 10
 fi
 if [ "${1:-}" = --rehearse ]; then
+    say "Ready to train. Start the same command without --rehearse"
     exit
 fi
 

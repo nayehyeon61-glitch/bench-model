@@ -657,17 +657,29 @@ python -m aerofno.v3.evaluate --model runs/gpu_flow/model.pt --data data/atlas -
 **서버에서 실행.** RTX PRO 6000 Blackwell처럼 bf16을 지원하는 96 GB GPU 하나와 빈 NVMe 520 GB(1 TB 디스크를 권한다)가 있는 리눅스 서버에서 [scripts/train_plus.sh](scripts/train_plus.sh) 하나로 돌린다.
 
 ```bash
-python -m venv venv && . venv/bin/activate      # Python 3.11 이상
+# 1. 코드와 환경. Python 3.11 이상
+git clone -b claude/project-thread-5i1l1x https://github.com/nayehyeon61-glitch/bench-model
+cd bench-model
+python3 -m venv venv
+. venv/bin/activate
 python -m pip install -r requirements.txt
-
-# 1) 자료를 받고, 학습이 그 GPU에서 얼마나 걸리고 메모리를 얼마나 쓰는지 재는 데까지
-nohup bash scripts/train_plus.sh --rehearse >> plus.log 2>&1 &
-
-# 2) 이어서 학습하고 2020년 68개 사례로 GenCast와 비교하는 데까지
-nohup bash scripts/train_plus.sh >> plus.log 2>&1 &
-
-tail -f plus.log                                # 진행 상황
 ```
+
+```bash
+# 2. 자료를 받고, 학습이 그 GPU에서 얼마나 걸리고 메모리를 얼마나 쓰는지 잰다
+nohup bash scripts/train_plus.sh --rehearse >> plus.log 2>&1 &
+tail -f plus.log      # 진행 상황. Ctrl+C를 눌러도 작업은 계속된다
+```
+
+`plus.log`에 `Ready to train`이 나오면 끝난 것이다.
+
+```bash
+# 3. 학습하고 2020년 68개 사례로 GenCast와 비교한다
+nohup bash scripts/train_plus.sh >> plus.log 2>&1 &
+tail -f plus.log
+```
+
+2번이 도는 동안 3번을 시작하면 3번은 아무것도 하지 않고 끝난다. 자료는 계정 없이 받는다. 서버에서 `storage.googleapis.com`(ERA5와 지리 자료)과 `naturalearth.s3.amazonaws.com`(해안선)에 접속할 수 있어야 한다. 이 브랜치가 `main`에 합쳐진 뒤에는 `-b claude/project-thread-5i1l1x`를 뺀다.
 
 어느 단계에서 멈춰도 같은 명령을 다시 실행하면 멈춘 곳에서 이어 한다. 자료를 둘 곳은 `DATA=/nvme/era15 bash scripts/train_plus.sh`처럼 명령 앞에 적는다. 결과는 `runs/plus`에 쌓인다.
 
