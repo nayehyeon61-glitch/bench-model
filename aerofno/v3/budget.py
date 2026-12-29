@@ -113,8 +113,9 @@ def main():
         print(f"{r['steps']:5d} {r['batch']:6d} {r['members']:8d} {str(r['checkpoint']):>11s} {r['peak'] / GIB:9.1f} "
               f"{r['work'] / 1e12:17.1f} {r['updates']:8d} {r['work'] * r['updates'] / 1e18:19.2f}")
     most, total = max(r['peak'] for r in result['stages']), sum(r['work'] * r['updates'] for r in result['stages'])
+    again = sum(r['work'] * r['updates'] for r in result['stages'] if r['members'] > 1)
     print(f'Largest peak {most / GIB:.1f} GiB, {100 * most / (args.memory * 1e9):.0f}% of {args.memory:g} GB. '
-          f'All updates together {total / 1e18:.2f} EFLOP')
+          f'All updates together {total / 1e18:.2f} EFLOP, and {again / 1e18:.2f} for every further network')
 
 
 if __name__ == '__main__':

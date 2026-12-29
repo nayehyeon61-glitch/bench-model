@@ -5,14 +5,17 @@
 #
 # Every step continues where it was interrupted. After a stop, start the same command again.
 # With the argument --rehearse it ends before the training, and has printed how long that would take.
+# The ensemble has NETWORKS networks, trained one after another. They share the training without noise.
+# The first one is complete and scored by itself before the second one starts.
 # The settings below can be given in front of the command, for example DATA=/nvme/era15 bash scripts/train_plus.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG=${CONFIG:-configs/v34plus.json}
-DATA=${DATA:-data/era15}  # Needs 500 GB of fast disk.
+DATA=${DATA:-data/era15}  # Needs 470 GB of fast disk.
 GRID=${GRID:-data/grid15.npz}
 OUT=${OUT:-runs/plus}
+NETWORKS=${NETWORKS:-4}
 DEVICE=${DEVICE:-cuda}
 START=${START:-1987-01-01}
 STOP=${STOP:-2021-01-16T12}
@@ -25,8 +28,14 @@ REFERENCE=${REFERENCE:-reference/gencast_2020_240x121.npz}
 
 say() { echo; echo "== $(date '+%F %T') $*"; }
 train() {
-    python -m aerofno.v3.train --config "$CONFIG" --data "$DATA" --grid "$GRID" --device "$DEVICE" \
-        --readers "$READERS" --out "$OUT" "$@"
+    python -m aerofno.v3.train --config "$CONFIG" --data "$DATA" --device "$DEVICE" --readers "$READERS" "$@"
+}
+score() {  # score NUMBER-OF-NETWORKS MODEL...
+    local card=$OUT/scorecard_$1.npz
+    shift
+    # shellcheck disable=SC2086
+    [ -e "$card" ] || python -m aerofno.v3.evaluate --model "$@" --data "$DATA" --device "$DEVICE" --out "$card" \
+        --leads $LEADS $SCORED
 }
 
 say "1/6 The device"
@@ -45,7 +54,7 @@ if device.type == "cuda":
     x = torch.randn(256, 256, device=device, dtype=torch.bfloat16)
     print("bf16 product", tuple((x @ x).shape))
 PY
-if [ ! -e "$OUT/start.pt" ]; then
+if [ ! -e "$OUT/run.json" ]; then
     python -m pytest tests -k each_device -q
 fi
 
@@ -58,20 +67,36 @@ python scripts/atlas_era.py --out "$DATA" --start "$START" --stop "$STOP" --colu
 say "3/6 Forecasts of the dynamical core for the training period"
 python -m aerofno.v3.dynamics --config "$CONFIG" --data "$DATA" --grid "$GRID" --device "$DEVICE" --batch 32
 
-if [ ! -e "$OUT/start.pt" ]; then
+if [ ! -e "$OUT/run.json" ]; then
     say "4/6 Rehearsal: time and memory of every stage"
-    train --rehearse 10
+    train --grid "$GRID" --out "$OUT" --rehearse 10
 fi
 if [ "${1:-}" = --rehearse ]; then
     exit
 fi
 
-say "5/6 Training"
-train --resume
-
-say "6/6 Scores on 2020, against GenCast"
-# shellcheck disable=SC2086
-[ -e "$OUT/scorecard.npz" ] || python -m aerofno.v3.evaluate --model "$OUT/model.pt" --data "$DATA" --device "$DEVICE" \
-    --out "$OUT/scorecard.npz" --leads $LEADS $SCORED
-python scripts/bench_table.py --reference "$REFERENCE" --runs "V3.4+=$OUT/scorecard.npz"
+models=()
+runs=()
+for n in $(seq "$NETWORKS"); do
+    if [ "$n" = 1 ]; then
+        folder=$OUT
+        start=(--grid "$GRID")
+    else
+        folder=$OUT/network$n
+        start=(--network "$n" --base "$OUT/pretrained.pt")
+    fi
+    if [ ! -e "$folder/model.pt" ]; then
+        say "5/6 Training, network $n of $NETWORKS"
+        train "${start[@]}" --out "$folder" --resume
+        # These serve to continue an interrupted run only. They take three times the room of model.pt.
+        rm -f "$folder/start.pt" "$folder/state.pt" "$folder/selected.pt" "$folder/latest.pt"
+    fi
+    models+=("$folder/model.pt")
+    if [ "$n" = 1 ] || [ "$n" = "$NETWORKS" ]; then
+        say "6/6 Scores on 2020 with $n of $NETWORKS networks, against GenCast"
+        score "$n" "${models[@]}"
+        runs+=("V3.4+ ($n)=$OUT/scorecard_$n.npz")
+        python scripts/bench_table.py --reference "$REFERENCE" --runs "${runs[@]}"
+    fi
+done
 say "Done"

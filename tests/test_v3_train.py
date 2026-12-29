@@ -46,7 +46,7 @@ def setting(tiny, tmp_path):
         config.write_text(json.dumps(cfg))
         args = dict(data=root, config=config, grid=tmp_path / 'grid.npz', atlas=None, base=None, relief=None, fine=None,
                     focus=None, fit_only=False, mode='joint', device='cpu', tf32=False, readers=2, resume=False,
-                    save_every=2, rehearse=None)
+                    save_every=2, rehearse=None, network=1)
         return train.run(argparse.Namespace(**{**args, **changes}, out=tmp_path / out))
     return call, cfg, root
 
@@ -113,12 +113,42 @@ def test_a_run_never_overwrites_another_one(setting, tmp_path):
     assert not (tmp_path / 'run/state.pt').exists() and not (tmp_path / 'run/start.pt').exists()
 
 
+def test_further_networks_share_only_the_training_without_noise(setting, tmp_path, monkeypatch):
+    call, cfg, _ = setting
+    call('first')
+    base = tmp_path / 'first/pretrained.pt'
+    assert torch.load(base, weights_only=True)['selection']['update'] == 3
+    later = dict(grid=None, base=base)
+    interrupted(call, monkeypatch, 4, 'second', network=2, **later)
+    call('second', network=2, resume=True, **later)
+    call('third', network=3, **later)
+    seeds = [checkpoint.load(tmp_path / name / 'model.pt')[1]['training']['seed'] for name in ('first', 'second', 'third')]
+    assert len(set(seeds)) == 3 and seeds[0] == cfg['training']['seed']
+    for name in ('second', 'third'):
+        assert [(r['update'], r['horizon_steps']) for r in history(tmp_path / name)] == [(2, 1), (3, 1), (5, 2), (6, 2)]
+        assert not (tmp_path / name / 'pretrained.pt').exists()
+    nets = [checkpoint.load(tmp_path / name / 'model.pt')[0] for name in ('first', 'second', 'third')]
+    learned = {name for name, _ in nets[0].named_parameters()}
+    first, *others = (net.state_dict() for net in nets)
+    for other in others:
+        # The same first guess, and other weights wherever the noise reaches.
+        assert all(torch.equal(v, other[k]) for k, v in first.items() if k not in learned)
+        assert not torch.equal(first['stir.weight'], other['stir.weight'])
+    assert not torch.equal(others[0]['stir.weight'], others[1]['stir.weight'])
+    with pytest.raises(ValueError, match='pretrained.pt'):
+        call('fourth', network=4)
+    cfg['training']['curriculum'] = cfg['training']['curriculum'][1:]
+    with pytest.raises(ValueError, match='starts without noise'):
+        call('fourth', network=4, **later)
+
+
 def test_a_rehearsal_times_every_stage_and_writes_nothing(setting, tmp_path, capsys):
     call, cfg, _ = setting
     rows = call('never', rehearse=2)
     assert [(r['steps'], r['batch'], r['members'], r['updates']) for r in rows] == [(1, 3, 1, 3), (1, 2, 2, 3), (2, 1, 2, 3)]
     assert all(r['seconds_per_update'] > 0 for r in rows)
-    assert not (tmp_path / 'never').exists() and 'All updates' in capsys.readouterr().out
+    told = capsys.readouterr().out
+    assert not (tmp_path / 'never').exists() and 'All updates' in told and 'every further network' in told
 
 
 def test_a_pretended_gpu_trains_the_same_network(setting, tmp_path, monkeypatch):

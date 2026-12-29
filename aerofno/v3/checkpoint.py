@@ -77,6 +77,16 @@ def load(path, adapter=None):
     return net.eval(), cfg
 
 
+def load_all(paths, adapter=None):
+    """The networks that make one ensemble together, and the configuration of the first one."""
+    if adapter is not None and len(paths) > 1:
+        raise ValueError('An adapter belongs to a single model')
+    nets, configs = zip(*(load(path, adapter) for path in paths))
+    if any(cfg['forecast']['steps'] != configs[0]['forecast']['steps'] for cfg in configs):
+        raise ValueError('The models forecast different horizons')
+    return list(nets), configs[0]
+
+
 def like(net, arch):
     """A new network of the given architecture on the grid and with the normalization of `net`."""
     return SphereForecast(arch, net.latitude.cpu().numpy(), net.longitude.cpu().numpy(), net.static.cpu(),

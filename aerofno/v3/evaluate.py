@@ -13,7 +13,7 @@ import torch
 
 from . import checkpoint, dynamics
 from .data import Archive, C
-from .predict import trajectories
+from .predict import groups, trajectories
 from .reference import cases
 from .scores import Scorecard, verify
 
@@ -21,6 +21,9 @@ from .scores import Scorecard, verify
 @torch.no_grad()
 def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     """Run one ensemble per issue index and verify it at the requested leads (hours).
+
+    net may be a list of networks that were trained apart. They share the
+    members of every ensemble equally.
 
     told(issue index) may give an intervention on the concepts for that case.
     Only aerofno.v3.concepts uses it, for diagnosis. finer is an archive of
@@ -37,10 +40,12 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     if issues.min() < 1 or issues.max() + steps.max() >= len(data.time):
         raise ValueError("Each case needs both history states and every verification time")
     members = settings["members"]
+    nets = list(net) if isinstance(net, (list, tuple)) else [net]
+    shared = groups(members, len(nets))
     card = Scorecard(data.time[issues], leads, members, label)
     # Verified where the network is. At 1.5 degrees a processor would need longer for the scores of 50
     # members than a GPU for their forecast.
-    device, area = net.area.device, net.area
+    device, area = nets[0].area.device, nets[0].area
     rng = torch.Generator(device=device).manual_seed(0)
     drawing = bool(settings.get('start_draw'))
     if drawing and finer is None:
@@ -48,13 +53,14 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
     for row, i in enumerate(issues):
         pair = data.batch([i], 0)[0][0]
         kept = {int(k): [] for k in steps}
-        ahead = net.stored_outlook(data, [i])
-        inside = None if ahead is None else net.stored_inside(data, finer, [i])
         analysis = torch.from_numpy(np.array(finer.state[finer.index(data.time[[i]])])) if drawing else None
-        for _, k, fields in trajectories(net, pair, data.time[i], settings, told(i) if told else None, ahead, inside,
-                                         analysis):
-            if k in kept:
-                kept[k].append(fields)
+        for one, chosen in zip(nets, shared):
+            ahead = one.stored_outlook(data, [i])
+            inside = None if ahead is None else one.stored_inside(data, finer, [i])
+            for _, k, fields in trajectories(one, pair, data.time[i], settings, told(i) if told else None, ahead, inside,
+                                             analysis, chosen):
+                if k in kept:
+                    kept[k].append(fields)
         for j, k in enumerate(steps):
             truth = torch.from_numpy(np.array(data.state[i + k])).to(device)
             card.put(row, j, verify(torch.cat(kept.pop(int(k))).to(device), truth, area, rng))
@@ -63,9 +69,10 @@ def score(net, data, issues, leads, settings, label="", told=None, finer=None):
 
 
 def run(args):
-    net, cfg = checkpoint.load(args.model, args.adapter)
+    nets, cfg = checkpoint.load_all(args.model, args.adapter)
     data = Archive(args.data)
-    checkpoint.same_grid(net, data.lat, data.lon)
+    for net in nets:
+        checkpoint.same_grid(net, data.lat, data.lon)
     f = dict(cfg["forecast"])
     for key in ("members", "member_batch", "seed", "start_draw"):
         value = getattr(args, key)
@@ -80,10 +87,11 @@ def run(args):
                           "Use fewer leads or members, or raise --max-bytes")
     issues = cases(data.time, args.start, args.stop, args.stride, args.block)
     issues = issues[issues >= 1]
-    net.to(args.device)
-    if net.core is not None:
-        dynamics.check(net.core, data)
-    card = score(net, data, issues, leads, f, args.label or str(args.model),
+    for net in nets:
+        net.to(args.device)
+        if net.core is not None:
+            dynamics.check(net.core, data)
+    card = score(nets, data, issues, leads, f, args.label or " + ".join(map(str, args.model)),
                  finer=Archive(args.fine) if args.fine else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     card.save(args.out)
@@ -91,7 +99,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--model", type=Path, nargs="+", required=True,
+                        help="model.pt. Several networks that were trained apart share the members equally")
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--data", type=Path, required=True, help="Archive directory with the analyses")
     parser.add_argument("--fine", type=Path, help="Archive of the same analyses on cells of half the size, for a model "

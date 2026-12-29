@@ -36,9 +36,20 @@ def history(path, init=None):
         return torch.from_numpy(x), times[1], lat, lon, None
 
 
+def groups(members, networks):
+    """The members of an ensemble in consecutive groups of nearly equal size, one for every network."""
+    if members < networks:
+        raise ValueError(f'{networks} networks need at least as many members')
+    return [range(i * members // networks, (i+1) * members // networks) for i in range(networks)]
+
+
 @torch.no_grad()
-def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=None, analysis=None):
+def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=None, analysis=None, chosen=None):
     """Yield (zero-based member offset, one-based step, CPU physical forecasts).
+
+    Networks that were trained apart make one ensemble when every one of
+    them gives the members of a group of its own: `chosen` is that range of
+    member numbers (see `groups`). Without it the network makes all members.
 
     ahead [1,83,H,W] is the forecast of the dynamical core from the issue
     time, where an archive holds it. Only such a stored forecast can have
@@ -95,8 +106,9 @@ def trajectories(net, pair, issue, settings, intervene=None, ahead=None, inside=
         if net.fine:
             # The core started from the estimate of the fine part alone.
             inside = second.new_zeros(1, *net.shape, NUMBERS)
-    for offset in range(0, members, batch):
-        n = min(batch, members-offset)
+    chosen = range(members) if chosen is None else chosen
+    for offset in range(chosen.start, chosen.stop, batch):
+        n = min(batch, chosen.stop-offset)
         # One generator per member, so a member does not depend on the batch size.
         stream = Stream(net, [generator(i) for i in range(offset, offset+n)], steps)
         old = first.expand(n, -1, -1, -1)
@@ -151,9 +163,10 @@ def _update(folder, offset, x, total, keep):
 
 
 def run(args):
-    net, cfg = checkpoint.load(args.model, args.adapter)
+    nets, cfg = checkpoint.load_all(args.model, args.adapter)
     pair, issue, lat, lon, data = history(args.input, args.init)
-    checkpoint.same_grid(net, lat, lon)
+    for net in nets:
+        checkpoint.same_grid(net, lat, lon)
     f = dict(cfg['forecast'])
     for key in ('steps', 'members', 'member_batch', 'seed', 'start_draw'):
         value = getattr(args, key)
@@ -161,6 +174,7 @@ def run(args):
             f[key] = value
     if not 1 <= f['steps'] <= cfg['forecast']['steps'] or min(f['member_batch'], f['members']) < 1:
         raise ValueError('Invalid member count or horizon beyond training configuration')
+    shared = groups(f['members'], len(nets))
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
     size = C * len(lat) * len(lon) * 4 * f['steps'] * (2 + f['members']*int(args.keep_members))
@@ -170,21 +184,26 @@ def run(args):
     times = issue + np.arange(1, f['steps']+1)*DT
     np.savez(root / 'coords.npz', init=issue, time=times, lat=lat, lon=lon,
              names=names, units=units, levels=LEVELS)
-    net.to(args.device)
-    ahead = inside = analysis = None
+    analysis = None
     finer = Archive(args.fine) if args.fine else None
-    if data is not None and net.core is not None:
-        dynamics.check(net.core, data)
-        ahead = net.stored_outlook(data, data.index([issue]))
-        if ahead is not None:
-            inside = net.stored_inside(data, finer, data.index([issue]))
     if f.get('start_draw'):
         if finer is None:
             raise ValueError('--start-draw needs the analysis of the issue time on finer cells (--fine)')
         analysis = torch.from_numpy(np.array(finer.state[finer.index([issue])]))
-    for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead, inside=inside, analysis=analysis):
-        _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
-    meta = dict(issue=str(issue), forecast=f, model_sha256=checkpoint.digest(args.model),
+    for net, chosen in zip(nets, shared):
+        net.to(args.device)
+        ahead = inside = None
+        if data is not None and net.core is not None:
+            dynamics.check(net.core, data)
+            ahead = net.stored_outlook(data, data.index([issue]))
+            if ahead is not None:
+                inside = net.stored_inside(data, finer, data.index([issue]))
+        for offset, step, fields in trajectories(net, pair, issue, f, ahead=ahead, inside=inside, analysis=analysis,
+                                                 chosen=chosen):
+            _update(root / f'{12*step:03d}h', offset, fields.numpy(), f['members'], args.keep_members)
+        net.cpu()
+    digests = [checkpoint.digest(path) for path in args.model]
+    meta = dict(issue=str(issue), forecast=f, model_sha256=digests[0] if len(digests) == 1 else digests,
                 adapter_sha256=checkpoint.digest(args.adapter) if args.adapter else None,
                 save_members=args.keep_members, spread_ddof=0)
     # Presence of this final file signals that all intermediate M2 files are now spreads.
@@ -193,7 +212,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', type=Path, required=True)
+    parser.add_argument('--model', type=Path, nargs='+', required=True,
+                        help='model.pt. Several networks that were trained apart share the members equally')
     parser.add_argument('--adapter', type=Path)
     parser.add_argument('--input', type=Path, required=True, help='Archive directory or two-frame NPZ')
     parser.add_argument('--init', help='UTC issue time when reading an archive')

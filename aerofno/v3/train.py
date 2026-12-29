@@ -126,6 +126,20 @@ def schedule(cfg):
     return factor
 
 
+def further(cfg, number):
+    """The settings of the second, third, ... network of an ensemble: the stages with noise again, with other draws.
+
+    The networks share the training without noise, which costs the most. They
+    differ by the order of the data and by the noise of the rest, and make
+    equal parts of the members (Ruehling Cachay et al., 2026, arXiv 2604.09041).
+    """
+    t = cfg['training']
+    noisy = [s for s in t['curriculum'] if s.get('members', t['members']) > 1]
+    if number < 2 or len(noisy) in (0, len(t['curriculum'])):
+        raise ValueError('A further network needs a number from 2 and a curriculum that starts without noise')
+    return dict(cfg, training=dict(t, curriculum=noisy, seed=t['seed'] + 10**6 * (number - 1)))
+
+
 def reshuffled(ids, rng):
     """Endless stream of training starts, in a fresh random order for every pass.
 
@@ -389,7 +403,7 @@ def rehearse(net, data, windows, cfg, physics, params, opt, readers, focus=None,
     """
     cuda = net.area.device.type == 'cuda'
     rng = np.random.default_rng(0)
-    total, rows = 0., []
+    total, again, rows = 0., 0., []
     for stage in cfg['training']['curriculum']:
         net.train()
         net.use_checkpoint = stage.get('checkpoint', cfg['architecture']['checkpoint_stages'])
@@ -404,6 +418,7 @@ def rehearse(net, data, windows, cfg, physics, params, opt, readers, focus=None,
             ticks.append(time.monotonic())
         each = (ticks[-1] - ticks[0]) / count
         total += each * stage['updates'] / 3600
+        again += each * stage['updates'] / 3600 * (stage.get('members', cfg['training']['members']) > 1)
         row = dict(steps=stage['steps'], batch=len(window.ids), members=stage.get('members', cfg['training']['members']),
                    seconds_per_update=round(each, 3), updates=stage['updates'],
                    hours=round(each * stage['updates'] / 3600, 2))
@@ -412,13 +427,18 @@ def rehearse(net, data, windows, cfg, physics, params, opt, readers, focus=None,
             row['gpu_reserved_gb'] = round(torch.cuda.max_memory_reserved() / 2**30, 1)
         rows.append(row)
         print(json.dumps(row), flush=True)
-    print(f'All updates: {total:.1f} hours, without the fits, the scores and the checkpoints', flush=True)
+    print(f'All updates: {total:.1f} hours, and {again:.1f} hours for every further network. '
+          'The fits, the scores and the checkpoints are not counted', flush=True)
     return rows
 
 
 def run(args):
     cfg = json.loads(args.config.read_text())
     validate_config(cfg)
+    if args.network > 1:
+        if not args.base:
+            raise ValueError('A further network starts from the pretrained.pt of the first one, given as --base')
+        cfg = further(cfg, args.network)
     if args.fit_only and not args.base:
         raise ValueError('--fit-only gives the network of a --base model another first guess')
     device = prepare(args.device, args.tf32)
@@ -533,6 +553,9 @@ def run(args):
                             checkpoint.save(out / 'selected.pt', net, cfg, record)
                     if step == stage['updates']:
                         checkpoint.save(out / 'latest.pt', net, cfg, record)
+                        if stage.get('members') == 1:
+                            # Further networks of the same ensemble start here (--network).
+                            checkpoint.save(out / 'pretrained.pt', net, cfg, record)
                 with (out / 'history.jsonl').open('a') as log:
                     log.write(json.dumps(record, allow_nan=False) + '\n')
                 print(record, flush=True)
@@ -569,6 +592,9 @@ def main():
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--tf32', action='store_true', help='Faster float32 products on recent NVIDIA GPUs')
     parser.add_argument('--readers', type=int, default=READERS, help='Threads that read the data of the next updates')
+    parser.add_argument('--network', type=int, default=1, metavar='N',
+                        help='Train the N-th network of an ensemble: from the pretrained.pt of the first one as --base '
+                             'through the stages with noise, with another seed')
     parser.add_argument('--resume', action='store_true',
                         help='Store the state of the run in --out, and continue the run that is there already')
     parser.add_argument('--save-every', type=int, default=500, help='With --resume: updates between two stored states')
